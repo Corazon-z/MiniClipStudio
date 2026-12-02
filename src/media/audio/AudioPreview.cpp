@@ -1,6 +1,4 @@
-// S05的音频生产线程每次代次都重新进入这里，单独打开输入并前置解码到目标位置。
-// libavcodec还原声音，libswresample统一为48k双声道float；每块同时带媒体采样位置和generation，
-// 消费端据此保留首音轨偏移、补前导静音，并拒绝跳转前的旧结果。S04的DecodeAudioFile不经这里。
+// 用途：按媒体时间解码、重采样音轨，支持预览跳转和取消。
 #define NOMINMAX
 #include "AudioPreview.h"
 #include "../ffmpeg/PreviewInput.h"
@@ -16,22 +14,56 @@ struct PreviewResampler {
     AVChannelLayout layout{};
     int rate = 0;
     int format = AV_SAMPLE_FMT_NONE;
-    // 先保持空状态，等首帧决定真实源格式之后才建立swr。
+
+    /**
+     * 功能：建立为空的预览重采样资源集合。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     PreviewResampler() = default;
-    // swr和源布局只能归这个代次所有，不能复制成两份释放责任。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     PreviewResampler(const PreviewResampler&) = delete;
-    // 赋值也不能复制转换器及布局所有权。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     PreviewResampler& operator=(const PreviewResampler&) = delete;
-    // 正常EOF或异常/跳转离开时都归还转换资源；只有正常EOF才在外层显式排空。
+
+    /**
+     * 功能：释放重采样器及保存的声道布局。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~PreviewResampler() { swr_free(&context); av_channel_layout_uninit(&layout); }
 };
-// FFmpeg返回无时间或换算溢出的标记不能变成音画同步锚点，统一在建立时间位置时拒绝。
+
+/**
+ * 功能：在两种时间单位之间换算位置，并检查溢出。
+ * 参数：value — 以输入时间单位表示的整数位置。
+ * 参数：from — 换算前的时间单位。
+ * 参数：to — 换算后的时间单位。
+ * 返回：以to为单位的整数位置；溢出时抛异常。
+ */
 int64_t RescalePosition(int64_t value, AVRational from, AVRational to) {
     const int64_t result = av_rescale_q(value, from, to);
     if (result == std::numeric_limits<int64_t>::min()) throw std::runtime_error("Audio preview timestamp overflow");
     return result;
 }
-// 将首帧相对共同文件原点的时间转换到48k采样格；用差值防止两条轨道各自从首帧归零。
+
+/**
+ * 功能：把源时间戳转换为相对共同原点的音频帧位置。
+ * 参数：timestamp — 源轨道时间戳，需结合timeBase解释。
+ * 参数：timeBase — 时间基，表示时间戳每一格对应多少秒。
+ * 参数：originUs — 音视频共同时间原点，微秒。
+ * 返回：相对共同起点的48kHz音频帧位置。
+ */
 int64_t RelativeSample(int64_t timestamp, AVRational timeBase, int64_t originUs) {
     const int64_t absoluteUs = RescalePosition(timestamp, timeBase, AV_TIME_BASE_Q);
     if ((originUs > 0 && absoluteUs < std::numeric_limits<int64_t>::min() + originUs) ||
@@ -41,8 +73,15 @@ int64_t RelativeSample(int64_t timestamp, AVRational timeBase, int64_t originUs)
 }
 }
 
-// VideoPlayer的音频生产线程同步调用本入口，先seek，再按真实帧建立新的swr，避免沿用旧代次延迟。
-// 首帧PTS确定共同媒体采样锚点，之后只按swr真实输出数量前进；跨目标块按采样点裁头，正常EOF保留尾块。
+/**
+ * 功能：从目标位置解码音轨，交付带时间位置的预览PCM块。
+ * 参数：source — 自有预览源信息，包含所选轨道和共同时间原点。
+ * 参数：targetUs — 相对媒体起点的目标位置，微秒。
+ * 参数：control — 借用停止标志和代次号的读取控制信息，不能比会话活得更久。
+ * 参数：consume — 同步接收自有PCM块或画面的回调；抛异常可终止处理。
+ * 返回：解码末尾位置等结果；停止或旧代取消时抛PreviewInterrupted。
+ * 注意：同步在调用线程执行耗时工作；GUI应交给后台会话调用。
+ */
 PreviewDecodeResult DecodePreviewAudio(const PreviewSource& source, int64_t targetUs,
     PreviewReadControl control, const std::function<void(PreviewAudioBlock)>& consume) {
     control.Check();
@@ -70,7 +109,13 @@ PreviewDecodeResult DecodePreviewAudio(const PreviewSource& source, int64_t targ
 
     // receive或swr排空每产生一段样本就调用deliver，保持绝对采样位置，跳过目标之前的数据。
     // 块只交出有效frames部分；每次consume前检查代次，回调自身也须在等待/入队时检查相同请求。
-    auto deliver = [&](int produced) {
+    auto deliver =
+    /**
+     * 功能：接收PCM块，写入队列或测试输出。
+     * 参数：produced — 本次重采样产出的有效音频帧数。
+     * 返回：无返回值。
+     */
+    [&](int produced) {
         if (nextOutputSample > std::numeric_limits<int64_t>::max() - produced)
             throw std::runtime_error("Audio preview output position overflow");
         const int64_t endSample = nextOutputSample + produced;
@@ -98,7 +143,13 @@ PreviewDecodeResult DecodePreviewAudio(const PreviewSource& source, int64_t targ
         result.endUs = RescalePosition(endSample, AVRational{1, PreviewRate}, AV_TIME_BASE_Q);
     };
     // 每次交包后取完解码帧，先核对时间/格式，再调用swr_convert；不能以编码包大小推导样本数。
-    auto receive = [&]() {
+    auto receive =
+    /**
+     * 功能：取尽当前可用的解码帧，交给后续处理。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：无返回值。
+     */
+    [&]() {
         for (;;) {
             control.Check();
             const int code = avcodec_receive_frame(input.Decoder(), frame.get());
@@ -159,7 +210,13 @@ PreviewDecodeResult DecodePreviewAudio(const PreviewSource& source, int64_t targ
         }
     };
     // send_packet遇EAGAIN先取帧再重送同一包，空包则通知解码器结束，取出正常EOF的尾部。
-    auto send = [&](const AVPacket* value) {
+    auto send =
+    /**
+     * 功能：送入编码包；先接收已有结果，再处理需要重送的情况。
+     * 参数：value — 借用的编码包，只在本次处理期间有效。
+     * 返回：无返回值。
+     */
+    [&](const AVPacket* value) {
         int code = avcodec_send_packet(input.Decoder(), value);
         if (code == AVERROR(EAGAIN)) { receive(); code = avcodec_send_packet(input.Decoder(), value); }
         input.CheckResult(code, "Send preview audio packet");

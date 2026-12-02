@@ -58,12 +58,34 @@
 <ClCompile Include="..\..\src\platform\windows\output\VideoSurface.cpp"><Filter>源文件</Filter></ClCompile>
 <ClInclude Include="..\..\apps\desktop\VideoPreviewWindow.h"><Filter>头文件</Filter></ClInclude>
 <ClCompile Include="..\..\apps\desktop\VideoPreviewWindow.cpp"><Filter>源文件</Filter></ClCompile>
+<ClInclude Include="..\..\apps\desktop\EditorWindow.h"><Filter>头文件</Filter></ClInclude>
+<ClCompile Include="..\..\apps\desktop\EditorWindow.cpp"><Filter>源文件</Filter></ClCompile>
+<ClInclude Include="..\..\apps\desktop\TimelineStrip.h"><Filter>头文件</Filter></ClInclude>
+<ClCompile Include="..\..\apps\desktop\TimelineStrip.cpp"><Filter>源文件</Filter></ClCompile>
+<ClInclude Include="..\..\src\project\EditorProject.h"><Filter>头文件</Filter></ClInclude>
+<ClCompile Include="..\..\src\project\EditorProject.cpp"><Filter>源文件</Filter></ClCompile>
+<ClCompile Include="..\..\src\timeline\SingleTrack.cpp"><Filter>源文件</Filter></ClCompile>
+<ClInclude Include="..\..\src\timeline\SingleTrack.h"><Filter>头文件</Filter></ClInclude>
+<ClCompile Include="..\..\src\timeline\ClipHistory.cpp"><Filter>源文件</Filter></ClCompile>
+<ClInclude Include="..\..\src\timeline\ClipHistory.h"><Filter>头文件</Filter></ClInclude>
+<ClCompile Include="..\..\src\timeline\TimelineGeometry.cpp"><Filter>源文件</Filter></ClCompile>
+<ClInclude Include="..\..\src\timeline\TimelineGeometry.h"><Filter>头文件</Filter></ClInclude>
+<ClCompile Include="..\..\src\export\TimelineExport.cpp"><Filter>源文件</Filter></ClCompile>
+<ClInclude Include="..\..\src\export\TimelineExport.h"><Filter>头文件</Filter></ClInclude>
+<ClCompile Include="..\..\src\export\TimelinePreview.cpp"><Filter>源文件</Filter></ClCompile>
+<ClInclude Include="..\..\src\export\TimelinePreview.h"><Filter>头文件</Filter></ClInclude>
+<ClCompile Include="..\..\src\media\encode\Mp4TrackEncoder.cpp"><Filter>源文件</Filter></ClCompile>
+<ClInclude Include="..\..\src\media\encode\Mp4TrackEncoder.h"><Filter>头文件</Filter></ClInclude>
+<ClInclude Include="..\..\src\persistence\EditorProjectFile.h"><Filter>头文件</Filter></ClInclude>
+<ClCompile Include="..\..\src\persistence\EditorProjectFile.cpp"><Filter>源文件</Filter></ClCompile>
 </ItemGroup>
 <ItemGroup>
 <ClInclude Include="..\..\src\platform\windows\capture\CameraCatalog.h"><Filter>头文件</Filter></ClInclude>
 <ClCompile Include="..\..\src\platform\windows\capture\CameraCatalog.cpp"><Filter>源文件</Filter></ClCompile>
 <ClInclude Include="..\..\src\capture\camera\CameraCapture.h"><Filter>头文件</Filter></ClInclude>
 <ClCompile Include="..\..\src\capture\camera\CameraCapture.cpp"><Filter>源文件</Filter></ClCompile>
+<ClInclude Include="..\..\src\media\stream\WhipVideoPublisher.h"><Filter>头文件</Filter></ClInclude>
+<ClCompile Include="..\..\src\media\stream\WhipVideoPublisher.cpp"><Filter>源文件</Filter></ClCompile>
 <ClInclude Include="..\..\src\capture\session\CameraSession.h"><Filter>头文件</Filter></ClInclude>
 <ClCompile Include="..\..\src\capture\session\CameraSession.cpp"><Filter>源文件</Filter></ClCompile>
 <ClInclude Include="..\..\apps\desktop\CameraWindow.h"><Filter>头文件</Filter></ClInclude>

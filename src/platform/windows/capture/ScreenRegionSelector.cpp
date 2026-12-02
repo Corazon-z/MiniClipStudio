@@ -1,4 +1,4 @@
-// 临时透明覆盖层接收拖动；DPI上下文仅在选择期间切换，结果始终保存为物理像素。
+// 用途：显示拖选覆盖层，返回校验后的屏幕物理像素区域。
 #include "ScreenRegionSelector.h"
 #include <algorithm>
 #include <cstdint>
@@ -9,10 +9,20 @@ namespace miniclip {
 namespace {
 struct PhysicalDpi {
     DPI_AWARENESS_CONTEXT previous = nullptr;
+    /**
+     * 功能：临时切换为物理像素坐标使用的DPI感知环境。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     PhysicalDpi() {
         previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if (!previous) throw std::runtime_error("Set screen selector DPI context failed");
     }
+    /**
+     * 功能：恢复选择线程原来的DPI感知环境。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~PhysicalDpi() { SetThreadDpiAwarenessContext(previous); }
 };
 struct Selection {
@@ -21,10 +31,23 @@ struct Selection {
     bool dragging = false, finished = false;
     std::optional<ScreenRegion> result;
 };
-// 鼠标点来自GetCursorPos，同线程DPI感知保证它和最终gdigrab偏移都是物理坐标。
+
+/**
+ * 功能：读取鼠标物理坐标，更新选区终点。
+ * 参数：selection — 输出参数：当前拖选状态及鼠标终点。
+ * 返回：无返回值。
+ */
 void ReadEnd(Selection& selection) {
     if (!GetCursorPos(&selection.end)) throw std::runtime_error("Read screen selection cursor failed");
 }
+/**
+ * 功能：处理区域选择覆盖层的拖动、绘图和取消消息。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：message — Windows消息或待显示的说明。
+ * 参数：wParam — Windows消息附带的整数或句柄参数。
+ * 参数：lParam — Windows消息附带的位置、指针等参数，按消息类型解释。
+ * 返回：Windows消息处理结果，未接管的消息交默认窗口过程。
+ */
 LRESULT CALLBACK RegionProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     auto* data = reinterpret_cast<Selection*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) {
@@ -75,6 +98,13 @@ LRESULT CALLBACK RegionProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     return DefWindowProcW(window, message, wParam, lParam);
 }
 }
+/**
+ * 功能：整理拖选方向、裁到桌面范围，再校验并收成偶数尺寸。
+ * 参数：start — 拖动起点，屏幕物理像素坐标。
+ * 参数：end — 拖动终点，屏幕物理像素坐标。
+ * 参数：desktop — 虚拟桌面的物理像素边界。
+ * 返回：有效区域；太小、太大或不相交时为nullopt。
+ */
 std::optional<ScreenRegion> NormalizeScreenRegion(POINT start, POINT end, const RECT& desktop) {
     const int64_t left = std::max(std::min(start.x, end.x), desktop.left);
     const int64_t top = std::max(std::min(start.y, end.y), desktop.top);
@@ -85,12 +115,22 @@ std::optional<ScreenRegion> NormalizeScreenRegion(POINT start, POINT end, const 
     if (width < 16 || height < 16 || width > 4096 || height > 4096 || width * height > 16000000) return {};
     return ScreenRegion{static_cast<int>(left), static_cast<int>(top), static_cast<int>(width), static_cast<int>(height)};
 }
+/**
+ * 功能：在物理像素坐标下读取整个虚拟桌面范围。
+ * 参数：无。
+ * 返回：虚拟桌面矩形，单位物理像素，左上角可能为负。
+ */
 RECT PhysicalDesktopBounds() {
     PhysicalDpi dpi;
     const int x = GetSystemMetrics(SM_XVIRTUALSCREEN), y = GetSystemMetrics(SM_YVIRTUALSCREEN);
     return RECT{x, y, x + GetSystemMetrics(SM_CXVIRTUALSCREEN), y + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
 }
-// 选择期间只处理UI消息；不启动媒体工作、不更改系统缩放或隐私设置。
+
+/**
+ * 功能：显示覆盖层，让用户拖选录屏区域。
+ * 参数：owner — 所属窗口句柄；空句柄表示独立窗口。
+ * 返回：拖选区域；Esc、右键或退出时为空。
+ */
 std::optional<ScreenRegion> SelectScreenRegion(HWND owner) {
     PhysicalDpi dpi;
     Selection data; data.desktop = PhysicalDesktopBounds();

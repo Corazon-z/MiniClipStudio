@@ -19,6 +19,15 @@ report = {'passed': False, 'desktop_requested': args.with_desktop,
 
 
 def run(exe, arguments, expected=0):
+    """运行测试命令，检查退出码，并记录或返回输出。
+
+    参数：
+        exe：要运行的程序路径。
+        arguments：传给测试程序的参数列表。
+        expected：预期退出码。
+    返回：
+        检查通过后的标准输出文字；部分脚本还合并标准错误。
+    """
     started = time.perf_counter()
     result = subprocess.run([str(exe), *map(str, arguments)], capture_output=True,
                             encoding='utf-8', errors='replace', timeout=45)

@@ -1,6 +1,4 @@
-﻿// 这个文件用FFmpeg的libavcodec和libavformat制作带B帧延迟的测试视频，供S02/S03验证。
-// MakeDelayedVideoFixture把8张已知亮度的图送进MPEG-4编码器，接收编码包并保存为AVI或NUT。
-// 编码器可能暂存画面，因此最后还要送入空帧并取完包；这让测试能发现收尾漏帧。
+﻿// 用途：生成带B帧延迟的素材，检查编解码是否完整收尾。
 #include "VideoFixtures.h"
 #include "../../src/media/ffmpeg/FfmpegSupport.h"
 #include <filesystem>
@@ -10,8 +8,12 @@ namespace {
 struct FixtureResources {
     AVFormatContext* output = nullptr;
     AVCodecContext* encoder = nullptr;
-    // 素材生成结束或中途抛异常时，在这里先释放编码器，再关闭文件并归还容器上下文。
-    // 这样测试失败也不会遗留已打开的夹具资源；文件是否生成成功仍由外层步骤判断。
+
+    /**
+     * 功能：释放测试素材的编码器、文件和封装上下文。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~FixtureResources() {
         avcodec_free_context(&encoder);
         if (output) {
@@ -21,8 +23,12 @@ struct FixtureResources {
     }
 };
 }
-// 先创建4fps、16×16的MPEG-4编码器，再逐张送入8帧灰度递增的画面，作为S02/S03的标准输入。
-// 每次send_frame后调用下面的receive取包；最后送nullptr排空编码器，再写容器尾部并关闭文件。
+
+/**
+ * 功能：生成8帧带B帧延迟的视频，检查解码收尾。
+ * 参数：path — 新测试素材的输出路径，不应已存在。
+ * 返回：无返回值。
+ */
 void MakeDelayedVideoFixture(const std::wstring& path) {
     if (std::filesystem::exists(path)) throw std::runtime_error("Fixture already exists");
     FixtureResources resources;
@@ -57,7 +63,13 @@ void MakeDelayedVideoFixture(const std::wstring& path) {
     Packet packet = NewPacket();
     // MakeDelayedVideoFixture每次送图后都调用它，用receive_packet取出当前已编码好的包。
     // 取到包后换算时间戳并写进容器，直到EAGAIN或EOF；一次送图不保证马上得到一个包。
-    auto receive = [&] {
+    auto receive =
+    /**
+     * 功能：取尽当前编码包，换算时间后写入输出。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：无返回值。
+     */
+    [&] {
         for (;;) {
             int ret = avcodec_receive_packet(encoder, packet.get());
             if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return;

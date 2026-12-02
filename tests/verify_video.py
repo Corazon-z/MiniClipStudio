@@ -1,4 +1,4 @@
-"""S02: verify real PNG pixels, frame count/drain and failure cleanup without FFmpeg CLI."""
+"""验证首帧PNG像素、解码排空和失败清理。"""
 from pathlib import Path
 import hashlib
 import json
@@ -9,19 +9,35 @@ import time
 import wave
 import zlib
 
+# 路径转换lambda：参数p为路径文字；返回解析后的绝对Path。
 exe, fixture_exe = map(lambda p: Path(p).resolve(), sys.argv[1:3])
 work = Path(__file__).resolve().parents[1] / 'workspace' / f'video-check-{time.time_ns()}'
 work.mkdir(parents=True)
 checks = []
 
 def run(program, args, expected=0):
+    """运行测试命令，检查退出码，并记录或返回输出。
+
+    参数：
+        program：要运行的程序路径。
+        args：传给测试程序的参数列表。
+        expected：预期退出码。
+    返回：
+        检查通过后的标准输出文字；部分脚本还合并标准错误。
+    """
     result = subprocess.run([str(program), *map(str, args)], capture_output=True, timeout=30)
     text = (result.stdout + result.stderr).decode('utf-8', errors='replace')
     assert result.returncode == expected, (args, result.returncode, text)
     return text
 
 def read_png(path):
-    """Validate PNG chunks and reconstruct all five scanline filters; no image dependency."""
+    """检查PNG数据块，并还原五种行过滤后的像素。
+
+    参数：
+        path：要读取或生成的文件路径，具体用途见功能说明。
+    返回：
+        图像宽度、高度及还原的像素行。
+    """
     data = path.read_bytes()
     assert data[:8] == b'\x89PNG\r\n\x1a\n'
     offset, packed, header, ended = 8, b'', None, False
@@ -61,7 +77,15 @@ def read_png(path):
     return width, height, rows
 
 def make_bmp(path, top_down):
-    # width=18 makes a BGR row 54 active bytes plus 2 padding bytes.
+    # 18像素宽的BGR行有54字节像素及2字节填充。
+    """生成具有已知颜色和行方向的BMP测试图片。
+
+    参数：
+        path：要读取或生成的文件路径，具体用途见功能说明。
+        top_down：true生成自顶向下存储的BMP，否则从底行存储。
+    返回：
+        无返回值；检查失败抛异常。
+    """
     width, height, stride = 18, 10, 56
     rows = []
     for y in range(height):

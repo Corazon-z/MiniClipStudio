@@ -1,6 +1,4 @@
-﻿// 这个文件定义窗口使用的后台任务管理者，负责S00录音/设备枚举和S01媒体探测。
-// Start接过任务并创建worker，窗口定时调用TryJoin，确认结束后再读取结果、ClearFinished。
-// 控制器独占Job，worker只借用；运行中只并发访问约定的atomic字段。S04由AudioPlayer另行管理。
+﻿// 用途：持有后台任务与线程，管理启动、停止和真实回收。
 #pragma once
 #include "../capture/audio/AudioRecorder.h"
 #include "../media/probe/MediaProbe.h"
@@ -25,23 +23,67 @@ struct RecordingJob {
 
 class RecordingController {
 public:
-    // 窗口创建管理者时从空状态开始，尚未持有任务或需要回收的线程。
+
+    /**
+     * 功能：初始化RecordingController，建立空闲状态。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     RecordingController() = default;
-    // 管理者销毁前调用Shutdown，先停止并等后台退出，避免Job比使用它的线程先消失。
+
+    /**
+     * 功能：停止任务并真实等待后台线程退出。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~RecordingController();
-    // 禁止复制控制器；任务和线程只有一个管理者，不能复制后由两处同时释放。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     RecordingController(const RecordingController&) = delete;
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     RecordingController& operator=(const RecordingController&) = delete;
-    // Controls/Poll通过这个借用指针查看任务；不能用它转移所有权或提前销毁Job。
+
+    /**
+     * 功能：取得控制器当前任务，供控制线程查询。
+     * 参数：无。
+     * 返回：当前任务的借用指针；无任务时为空，调用方不可释放。
+     */
     RecordingJob* Current() const { return job_.get(); }
-    // StartJob把任务唯一所有权交给这里；旧任务未回收时拒绝再接一份，避免两个worker争用会话。
+
+    /**
+     * 功能：接管任务，并启动后台录音或查询线程。
+     * 参数：job — 转移给控制器的任务独占智能指针，调用后不再由原处管理。
+     * 返回：无返回值。
+     */
     void Start(std::unique_ptr<RecordingJob> job);
-    // Poll用它零等待检查worker：没结束就返回false，真实退出才join，让GUI随后安全读取普通结果。
-    // 观察失败会抛异常并保留任务，不能把超时或观察错误当成线程已经退出。
+
+    /**
+     * 功能：零等待检查工作线程，确认退出后再回收。
+     * 参数：无。
+     * 返回：没有线程或本次已回收线程时为true；线程未退出时为false。
+     */
     bool TryJoin();
-    // Poll显示完结果后调用它归还Job；线程还未join时拒绝清空，因为worker可能仍在使用任务。
+
+    /**
+     * 功能：清除已回收线程对应的任务。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void ClearFinished();
-    // wmain退出和析构用它兜底：请求取消，真实join，再释放Job；这不是硬超时强杀线程。
+
+    /**
+     * 功能：请求停止并等待线程真正退出，完成退出兜底。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void Shutdown();
 private:
     std::unique_ptr<RecordingJob> job_;

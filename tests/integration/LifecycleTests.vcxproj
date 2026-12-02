@@ -16,6 +16,17 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="LifecycleTests.cpp" />
+    <ClCompile Include="EditorProjectTests.cpp" />
+    <ClInclude Include="EditorProjectTests.h" />
+    <ClCompile Include="..\..\src\project\EditorProject.cpp" />
+    <ClCompile Include="..\..\src\timeline\SingleTrack.cpp" />
+    <ClCompile Include="..\..\src\timeline\ClipHistory.cpp" />
+    <ClCompile Include="..\..\src\timeline\TimelineGeometry.cpp" />
+    <ClCompile Include="..\..\apps\desktop\TimelineStrip.cpp" />
+    <ClCompile Include="..\..\src\export\TimelineExport.cpp" />
+    <ClCompile Include="..\..\src\export\TimelinePreview.cpp" />
+    <ClCompile Include="..\..\src\media\encode\Mp4TrackEncoder.cpp" />
+    <ClCompile Include="..\..\src\persistence\EditorProjectFile.cpp" />
     <ClInclude Include="ScreenCaptureTests.h" />
     <ClCompile Include="ScreenCaptureTests.cpp" />
     <ClCompile Include="CameraTests.cpp" />
@@ -76,6 +87,8 @@
     <ClCompile Include="..\..\src\platform\windows\capture\CameraCatalog.cpp" />
     <ClInclude Include="..\..\src\capture\camera\CameraCapture.h" />
     <ClCompile Include="..\..\src\capture\camera\CameraCapture.cpp" />
+    <ClInclude Include="..\..\src\media\stream\WhipVideoPublisher.h" />
+    <ClCompile Include="..\..\src\media\stream\WhipVideoPublisher.cpp" />
     <ClInclude Include="..\..\src\capture\session\CameraSession.h" />
     <ClCompile Include="..\..\src\capture\session\CameraSession.cpp" />
   </ItemGroup>

@@ -1,13 +1,24 @@
-﻿// 用同步回调的已知像素与真实后台线程验证S06，既不mock编码器，也不依赖ffmpeg命令行。
+﻿// 用途：验证采集会话的像素、停止、文件收尾和线程回收。
 #include "CameraTests.h"
 #include "../../src/capture/session/CameraSession.h"
 #include "../../apps/desktop/ConsoleStopSignal.h"
 #include <filesystem>
 namespace miniclip {
 namespace {
-// 显式检查在Debug和Release均有效，不依赖C++assert开关。
+
+/**
+ * 功能：验证测试条件，不成立时抛出带说明的异常。
+ * 参数：condition — 待验证的条件。
+ * 参数：reason — 条件不成立时抛出的错误说明。
+ * 返回：无返回值。
+ */
 void Require(bool condition, const char* reason) { if (!condition) throw std::runtime_error(reason); }
-// 用实际线程退出而非状态标志回收；超时抛错后析构仍真实join，不丢弃后台资源。
+
+/**
+ * 功能：等待测试会话真正结束，超时则报告失败。
+ * 参数：session — 被观察的采集会话；不转移所有权。
+ * 返回：无返回值。
+ */
 void Join(CameraSession& session) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (!session.TryJoin()) {
@@ -17,12 +28,24 @@ void Join(CameraSession& session) {
 }
 
 }
-// 四组独立语义：自有像素、预取消、回调失败、可反复启动并收口的真实线程。
+
+/**
+ * 功能：检查预览像素、停止、失败以及会话重启和回收。
+ * 参数：source — 已知测试素材的输入路径。
+ * 参数：output — 新输出文件的路径；不得覆盖已有文件。
+ * 返回：无返回值。
+ */
 void TestCameraSession(const std::wstring& source, const std::wstring& output) {
     CameraCaptureOptions options; options.testInput = source;
     std::atomic<bool> stop{false};
     int pictures = 0; int64_t previous = -1;
-    auto result = RunCameraCapture(options, stop, [&](PreviewPicture picture) {
+    auto result = RunCameraCapture(options, stop,
+    /**
+     * 功能：检查回调收到的数据，并记录测试观测。
+     * 参数：picture — 本次交付的自有BGRA画面。
+     * 返回：无返回值。
+     */
+    [&](PreviewPicture picture) {
         Require(picture.width == 64 && picture.height == 48, "Unexpected test picture dimensions");
         Require(picture.ptsUs > previous, "Preview picture timestamp did not increase");
         previous = picture.ptsUs;
@@ -38,7 +61,13 @@ void TestCameraSession(const std::wstring& source, const std::wstring& output) {
     Require(result.stopped && !result.saved && !std::filesystem::exists(output), "Pre-stop opened output");
     stop.store(false);
     bool threw = false;
-    try { RunCameraCapture(options, stop, [](PreviewPicture) { throw std::runtime_error("deliberate camera consumer failure"); }); }
+    try { RunCameraCapture(options, stop,
+    /**
+     * 功能：故意抛出测试异常，验证调用方的资源回收。
+     * 参数：第1项（未命名） — 本次交付的自有BGRA画面。
+     * 返回：无返回值。
+     */
+    [](PreviewPicture) { throw std::runtime_error("deliberate camera consumer failure"); }); }
     catch (const std::runtime_error&) { threw = true; }
     Require(threw && !std::filesystem::exists(output), "Callback failure published a recording");
     CameraSession session;
@@ -53,6 +82,13 @@ void TestCameraSession(const std::wstring& source, const std::wstring& output) {
     session.Start(options); Join(session);
     Require(session.Snapshot().state == CameraState::Failed, "Missing input not reported as failure");
 }
+/**
+ * 功能：在独立控制台中触发中断，并核对录制已正确收尾。
+ * 参数：source — 已知测试素材的输入路径。
+ * 参数：output — 新输出文件的路径；不得覆盖已有文件。
+ * 参数：controlBreak — true发送Ctrl+Break，false发送Ctrl+C。
+ * 返回：无返回值。
+ */
 void TestConsoleRecordingStop(const std::wstring& source, const std::wstring& output, bool controlBreak) {
     DWORD processIds[2]{};
     Require(GetConsoleProcessList(processIds, 2) == 1 && processIds[0] == GetCurrentProcessId(),
@@ -61,7 +97,13 @@ void TestConsoleRecordingStop(const std::wstring& source, const std::wstring& ou
     CameraCaptureOptions options; options.testInput = source; options.outputFile = output; options.outputFps = 25;
     std::atomic<bool> stop{false};
     int pictures = 0;
-    auto result = RunCameraCapture(options, stop, [&](PreviewPicture) {
+    auto result = RunCameraCapture(options, stop,
+    /**
+     * 功能：检查回调收到的数据，并记录测试观测。
+     * 参数：第1项（未命名） — 本次交付的自有BGRA画面。
+     * 返回：无返回值。
+     */
+    [&](PreviewPicture) {
         if (++pictures != 10) return;
         Require(GenerateConsoleCtrlEvent(controlBreak ? CTRL_BREAK_EVENT : CTRL_C_EVENT, 0) != 0,
             "Generate isolated recording stop signal failed");

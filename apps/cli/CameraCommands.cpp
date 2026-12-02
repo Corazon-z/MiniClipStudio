@@ -1,4 +1,4 @@
-// CLI可独立验证S06，不依赖操作窗口；simulate明确使用测试文件，不把它当真实摄像头证据。
+// 用途：解析摄像头与区域录屏命令，处理停止和结果输出。
 #define NOMINMAX
 #include "CameraCommands.h"
 #include <Windows.h>
@@ -15,42 +15,91 @@ extern "C" {
 namespace miniclip {
 namespace {
 std::atomic<bool> interrupted{false};
-// 控制台回调只发停止请求，编码器排空和文件保存留给采集线程。
+
+/**
+ * 功能：接收Ctrl+C或Ctrl+Break，只设置停止请求。
+ * 参数：event — Windows控制台事件类型。
+ * 返回：TRUE表示已接管该事件，FALSE表示交给其他处理器。
+ */
 BOOL WINAPI OnConsole(DWORD event) {
     if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
     interrupted.store(true); return TRUE;
 }
 struct ConsoleControl {
+    /**
+     * 功能：登记命令行录制的控制台停止处理器。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     ConsoleControl() { interrupted.store(false); if (!SetConsoleCtrlHandler(OnConsole, TRUE)) throw std::runtime_error("Install camera stop handler failed"); }
+    /**
+     * 功能：撤销命令行录制的控制台处理器。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~ConsoleControl() { if (!SetConsoleCtrlHandler(OnConsole, FALSE)) std::fputs("Remove camera stop handler failed\n", stderr); }
 };
-// 参数必须完整解析且非负；std::stod接受nan/inf，额外的有限值检查不能省略。
+
+/**
+ * 功能：把参数解析为有限、非负且不超过86400的数值。
+ * 参数：value — 待完整解析的命令行文字。
+ * 返回：解析出的double数值；非法参数抛异常。
+ */
 double Number(const wchar_t* value) {
     size_t used = 0; const double result = std::stod(value, &used);
     if (used != wcslen(value) || !std::isfinite(result) || result < 0 || result > 86400) throw std::runtime_error("Invalid camera numeric argument");
     return result;
 }
+/**
+ * 功能：将参数完整解析为合法整数。
+ * 参数：value — 待完整解析的命令行文字。
+ * 返回：解析出的整数；不完整、超范围或非整数参数会抛异常。
+ */
 int Integer(const wchar_t* value) {
     const double result = Number(value);
     if (std::floor(result) != result) throw std::runtime_error("Camera argument must be an integer");
     return static_cast<int>(result);
 }
-// 屏幕可位于主屏左/上方，所以坐标允许负数；尺寸/帧率仍使用原非负解析。
+
+/**
+ * 功能：将录屏坐标解析为int，允许负坐标。
+ * 参数：value — 待完整解析的命令行文字。
+ * 返回：有符号int坐标；超出int范围或含多余字符时抛异常。
+ */
 int Coordinate(const wchar_t* value) {
     size_t used = 0; const auto number = std::stoll(value, &used);
     if (used != wcslen(value) || number < (std::numeric_limits<int>::min)() || number > (std::numeric_limits<int>::max)())
         throw std::runtime_error("Invalid screen coordinate");
     return static_cast<int>(number);
 }
-template<class T> const T& At(const std::vector<T>& list, int index) {
+template<class T>
+/**
+ * 功能：按下标取得列表元素，并检查越界。
+ * 参数：list — 供读取的列表；返回的引用不能比列表活得更久。
+ * 参数：index — 元素下标，从0开始。
+ * 返回：列表元素的借用引用；下标越界时抛异常。
+ */
+const T& At(const std::vector<T>& list, int index) {
     if (static_cast<size_t>(index) >= list.size()) throw std::runtime_error("Camera/device/mode index out of range");
     return list[index];
 }
 }
-// 名字序号只用于本次交互，实际引擎接收复制的唯一名；模式包含真实采集帧间隔。
+
+/**
+ * 功能：解析摄像头或录屏参数，完成采集并打印结果。
+ * 参数：argc — 启动参数个数，包含程序名。
+ * 参数：argv — 启动参数数组，Windows宽字符串。
+ * 返回：0表示成片已保存，3表示未发布或选择取消，2表示用法不正确；运行错误向外抛异常。
+ */
 int RunCameraCommand(int argc, wchar_t** argv) {
     // 诊断只改变当前互斥CLI任务的日志级别，退出时恢复，避免影响后续工具调用。
-    struct RestoreLog { int level = av_log_get_level(); ~RestoreLog() { av_log_set_level(level); } } restore;
+    struct RestoreLog { int level = av_log_get_level();
+    /**
+     * 功能：恢复本次命令前的FFmpeg日志级别。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
+    ~RestoreLog() { av_log_set_level(level); } } restore;
     const std::wstring command = argv[1];
     if (command == L"--cameras" && argc == 2) {
         const auto devices = ListCameraDevices();
@@ -113,11 +162,23 @@ int RunCameraCommand(int argc, wchar_t** argv) {
     }
     ConsoleControl console;
     int64_t seen = 0;
-    const auto result = RunCameraCapture(options, interrupted, [&](PreviewPicture picture) {
+    const auto result = RunCameraCapture(options, interrupted,
+    /**
+     * 功能：故意抛出测试异常，验证调用方的资源回收。
+     * 参数：picture — 本次交付的自有BGRA画面。
+     * 返回：无返回值。
+     */
+    [&](PreviewPicture picture) {
         ++seen;
         if (picture.bgra.size() != size_t(picture.width) * picture.height * 4) throw std::runtime_error("Bad camera preview buffer");
         if (stopAfterFrames && seen >= stopAfterFrames) interrupted.store(true);
-    }, [](const std::string& message) { std::fprintf(stderr, "%s\n", message.c_str()); });
+    },
+    /**
+     * 功能：打印当前任务的进度或状态。
+     * 参数：message — 要显示或转发的UTF-8状态文字。
+     * 返回：无返回值。
+     */
+    [](const std::string& message) { std::fprintf(stderr, "%s\n", message.c_str()); });
     std::printf("CAMERA_RESULT {\"source\":\"%s\",\"simulated\":%s,\"saved\":%s,\"stopped\":%s,\"preview_frames\":%lld,\"video_frames\":%lld,\"audio_samples\":%lld,\"origin_us\":%lld}\n",
         options.screenRegion ? "screen-region" : simulated ? "test-file" : "camera", simulated ? "true" : "false", result.saved ? "true" : "false", result.stopped ? "true" : "false",
         static_cast<long long>(result.previewFrames), static_cast<long long>(result.media.videoFrames),

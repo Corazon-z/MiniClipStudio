@@ -1,5 +1,4 @@
-// 这里检查S05实际交付的像素/样本与播放状态。普通数值检查不用设备，播放检查使用真实WASAPI但静音。
-// headless测试只观测调度邮箱，不冒充WM_PAINT、物理屏幕呈现或人工听感验收。
+// 用途：验证音视频预览的解码、同步、跳转和停止。
 #define NOMINMAX
 #include "VideoPlaybackTests.h"
 #include "../../src/playback/VideoPlayer.h"
@@ -15,28 +14,63 @@
 #include <thread>
 using namespace miniclip;
 namespace {
-// 测试条件不满足时立即向独立入口报告具体原因，不继续输出假成功。
+
+/**
+ * 功能：验证测试条件，不成立时抛出带说明的异常。
+ * 参数：value — 待验证的测试条件。
+ * 参数：text — 待显示、转换或校验的文字；UTF-8与宽字符串按声明区分。
+ * 返回：无返回值。
+ */
 void RequirePreview(bool value, const char* text) { if (!value) throw std::runtime_error(text); }
 // 截止时间只管测试等待；超时后对象仍必须停止并真实join，不能把超时当退出。
-template<class Predicate> void AwaitPreview(Predicate done, const char* text) {
+template<class Predicate>
+/**
+ * 功能：等待预览测试条件成立，超时则失败。
+ * 参数：done — 返回true表示测试条件已满足的函数。
+ * 参数：text — 待显示、转换或校验的文字；UTF-8与宽字符串按声明区分。
+ * 返回：无返回值。
+ */
+void AwaitPreview(Predicate done, const char* text) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (!done()) {
         if (std::chrono::steady_clock::now() > deadline) throw std::runtime_error(text);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 }
-// 等待过程中先看失败，避免用后续“等画面超时”盖住真正的解码/设备错误。
+
+/**
+ * 功能：检查视频会话是否已报告失败。
+ * 参数：player — 被观察的播放会话；不转移所有权。
+ * 返回：无返回值。
+ */
 void CheckVideoFailure(const VideoPlayer& player) {
     const auto status = player.Snapshot();
     if (status.state == PlaybackState::Failed) throw std::runtime_error(status.message);
 }
-// 已请求停止或自然结束后，轮询真正的线程回收；不用固定sleep猜测退出。
+
+/**
+ * 功能：等待视频播放线程回收，并检查最终状态。
+ * 参数：player — 被观察的播放会话；不转移所有权。
+ * 返回：无返回值。
+ */
 void JoinVideo(VideoPlayer& player) {
-    AwaitPreview([&] { CheckVideoFailure(player); return player.TryJoin(); }, "Video thread did not exit");
+    AwaitPreview(
+    /**
+     * 功能：检查并回收已结束的线程。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+     */
+    [&] { CheckVideoFailure(player); return player.TryJoin(); }, "Video thread did not exit");
 }
 }
 
-// 打开输入取得共同原点，再分别调用两条同步解码链，保存它们真实交出的时间、像素和PCM。
+/**
+ * 功能：分别解码预览音视频，输出可独立核对的数据。
+ * 参数：file — 本地输入文件路径（Windows宽字符串）。
+ * 参数：seconds — 时间位置或时长，秒。
+ * 参数：prefix — 输出路径或输出前缀；成品文件不得覆盖已有文件。
+ * 返回：无返回值。
+ */
 void InspectPreviewDecoders(const std::wstring& file, double seconds, const std::wstring& prefix) {
     const std::filesystem::path jsonPath(prefix + L".json"), pcmPath(prefix + L".f32");
     RequirePreview(!std::filesystem::exists(jsonPath) && !std::filesystem::exists(pcmPath), "Preview inspection output already exists");
@@ -50,7 +84,13 @@ void InspectPreviewDecoders(const std::wstring& file, double seconds, const std:
     json << "{\"origin_us\":" << source.originUs << ",\"duration_us\":" << source.durationUs.value_or(-1)
         << ",\"video_stream\":" << source.videoStream << ",\"audio_stream\":" << source.audioStream << ",\"pictures\":[";
     bool first = true;
-    const auto video = DecodePreviewVideo(source, target, control, [&](PreviewPicture picture) {
+    const auto video = DecodePreviewVideo(source, target, control,
+    /**
+     * 功能：检查回调收到的数据，并记录测试观测。
+     * 参数：picture — 本次交付的自有BGRA画面。
+     * 返回：无返回值。
+     */
+    [&](PreviewPicture picture) {
         RequirePreview(picture.generation == 7 && !picture.bgra.empty(), "Invalid decoded preview picture");
         if (!first) json << ',';
         first = false;
@@ -60,7 +100,13 @@ void InspectPreviewDecoders(const std::wstring& file, double seconds, const std:
     json << "],\"video_frames\":" << video.frames << ",\"video_end_us\":" << video.endUs;
     int64_t samples = 0, firstSample = -1, previousEnd = -1;
     if (source.audioStream >= 0) {
-        const auto audio = DecodePreviewAudio(source, target, control, [&](PreviewAudioBlock block) {
+        const auto audio = DecodePreviewAudio(source, target, control,
+        /**
+         * 功能：接收PCM块，写入队列或测试输出。
+         * 参数：block — 带样本位置及代次的自有PCM块。
+         * 返回：无返回值。
+         */
+        [&](PreviewAudioBlock block) {
             RequirePreview(block.generation == 7 && block.frames > 0 && block.frames <= PreviewBlockFrames, "Invalid preview audio block");
             if (firstSample < 0) firstSample = block.startSample;
             RequirePreview(previousEnd < 0 || previousEnd == block.startSample, "PCM output timeline is discontinuous");
@@ -82,22 +128,50 @@ void InspectPreviewDecoders(const std::wstring& file, double seconds, const std:
     std::puts("PASS: actual preview decoder pixels/timestamps/PCM written for independent verification");
 }
 
-// 一次播放依次检查真实时钟推进、暂停冻结、跨GOP定位、旧代次拒绝及EOF后的重新定位。
+/**
+ * 功能：验证播放、暂停、跳转及停止后的线程回收。
+ * 参数：file — 本地输入文件路径（Windows宽字符串）。
+ * 返回：无返回值。
+ */
 void TestVideoPlayback(const std::wstring& file) {
     VideoPlayer player;
     player.SetVolume(0);
     player.Start(file);
-    AwaitPreview([&] { CheckVideoFailure(player); return player.Snapshot().positionUs > 150000 && bool(player.TakePicture()); }, "Preview did not start");
+    AwaitPreview(
+    /**
+     * 功能：检查播放进度是否达到测试要求。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+     */
+    [&] { CheckVideoFailure(player); return player.Snapshot().positionUs > 150000 && bool(player.TakePicture()); }, "Preview did not start");
     player.SetPaused(true);
-    AwaitPreview([&] { CheckVideoFailure(player); return player.Snapshot().state == PlaybackState::Paused; }, "Preview pause was not acknowledged");
+    AwaitPreview(
+    /**
+     * 功能：检查播放是否进入暂停状态，或是否应结束等待。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+     */
+    [&] { CheckVideoFailure(player); return player.Snapshot().state == PlaybackState::Paused; }, "Preview pause was not acknowledged");
     const auto paused = player.Snapshot();
     std::this_thread::sleep_for(std::chrono::milliseconds(180));
     RequirePreview(player.Snapshot().positionUs == paused.positionUs, "Paused master clock advanced");
-    auto seekAndCheck = [&](double target) {
+    auto seekAndCheck =
+    /**
+     * 功能：检查回调收到的数据，并记录测试观测。
+     * 参数：target — 测试跳转位置，秒。
+     * 返回：无返回值。
+     */
+    [&](double target) {
         const uint64_t gen = player.Seek(target);
         RequirePreview(!player.TakePicture(), "Seek left an old picture visible");
         std::shared_ptr<const PreviewPicture> picture;
-        AwaitPreview([&] {
+        AwaitPreview(
+        /**
+         * 功能：检查队列、暂停或停止状态，判断是否可以继续。
+         * 参数：无；外部状态由捕获列表提供。
+         * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+         */
+        [&] {
             CheckVideoFailure(player);
             picture = player.TakePicture();
             const auto state = player.Snapshot();
@@ -113,7 +187,13 @@ void TestVideoPlayback(const std::wstring& file) {
     // 连续替换时只允许最后一个目标成为当前图；旧EOF、旧帧、旧读取均须失效。
     player.Seek(0.4); player.Seek(2.3); seekAndCheck(1.7);
     player.SetPaused(false);
-    AwaitPreview([&] { CheckVideoFailure(player); player.TakePicture(); return player.Snapshot().positionUs > 1800000; }, "Preview resume did not advance");
+    AwaitPreview(
+    /**
+     * 功能：检查播放进度是否达到测试要求。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+     */
+    [&] { CheckVideoFailure(player); player.TakePicture(); return player.Snapshot().positionUs > 1800000; }, "Preview resume did not advance");
     player.Stop(); JoinVideo(player);
     RequirePreview(player.Snapshot().state == PlaybackState::Stopped, "Preview stop failed");
     // 从结尾前播放到EOF，检查时钟/双轨尾部都能收完，再从自然结束状态跳回前面。
@@ -125,26 +205,54 @@ void TestVideoPlayback(const std::wstring& file) {
     RequirePreview(ended.durationUs && ended.positionUs >= *ended.durationUs - 1000, "Preview completed before device clock covered media tail");
     RequirePreview(ended.videoQueueHighWater <= VideoPlayer::VideoCapacity && ended.audioQueueHighWater <= VideoPlayer::AudioCapacity, "Unbounded preview queues");
     player.Seek(0.6);
-    AwaitPreview([&] { CheckVideoFailure(player); player.TakePicture(); return player.Snapshot().positionUs > 700000; }, "Seek after EOF failed");
+    AwaitPreview(
+    /**
+     * 功能：检查播放进度是否达到测试要求。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+     */
+    [&] { CheckVideoFailure(player); player.TakePicture(); return player.Snapshot().positionUs > 700000; }, "Seek after EOF failed");
     player.Stop(); JoinVideo(player);
     // 在打开输入时连续seek再停止，检查metadata读取被代次中断时会重试最新请求，而非结束新会话。
     player.Start(file); player.Seek(2.0); player.Seek(0.3); player.Stop(); JoinVideo(player);
     RequirePreview(player.Snapshot().state == PlaybackState::Stopped, "Seek/stop during opening failed");
     // 消费端发布回调失败时，也必须唤醒满队列生产者并真实回收。
-    player.Start(file, [] { throw std::runtime_error("Intentional preview callback failure"); });
-    AwaitPreview([&] { return player.TryJoin(); }, "Preview failure did not join workers");
+    player.Start(file,
+    /**
+     * 功能：故意抛出测试异常，验证调用方的资源回收。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：无返回值。
+     */
+    [] { throw std::runtime_error("Intentional preview callback failure"); });
+    AwaitPreview(
+    /**
+     * 功能：检查并回收已结束的线程。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+     */
+    [&] { return player.TryJoin(); }, "Preview failure did not join workers");
     RequirePreview(player.Snapshot().state == PlaybackState::Failed, "Preview callback failure was hidden");
     std::printf("PASS video playback; audio_master=%d; scheduled=%lld; schedule_lateness_us=%lld; queues=%zu/%zu; position_us=%lld\n",
         ended.audioMaster, static_cast<long long>(ended.scheduledFrames), static_cast<long long>(ended.maxScheduleLatenessUs),
         ended.videoQueueHighWater, ended.audioQueueHighWater, static_cast<long long>(ended.positionUs));
 }
 
-// 在不跳转的完整播放中采集调度与媒体时钟，独立核对尾部、静音补齐和源帧覆盖。
+/**
+ * 功能：播放已知素材并打印队列、时钟和绘制统计。
+ * 参数：file — 本地输入文件路径（Windows宽字符串）。
+ * 返回：无返回值。
+ */
 void MeasureVideoPlayback(const std::wstring& file) {
     VideoPlayer player; player.SetVolume(0); player.Start(file);
     int64_t observations = 0, maxMailboxLate = 0;
     const auto started = std::chrono::steady_clock::now();
-    AwaitPreview([&] {
+    AwaitPreview(
+    /**
+     * 功能：检查并回收已结束的线程。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+     */
+    [&] {
         CheckVideoFailure(player);
         const auto picture = player.TakePicture();
         const auto status = player.Snapshot();

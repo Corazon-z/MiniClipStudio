@@ -1,6 +1,6 @@
 ﻿# 产品模块目录与状态
 
-2026-11-11。所有目录已落地，目录说明不等于功能实现。现有录音基础提取已完成；剩余目录保留职责说明，不生成空壳实现。
+所有目录已落地，目录表描述职责。编辑工程使用 `apps/desktop/EditorWindow`、`src/project/EditorProject`、`src/persistence/EditorProjectFile`。S10 加入 `src/timeline/SingleTrack`、`src/export/TimelineExport` 和共用 MP4 编码器。 [新增功能与运行方式](EDITOR_TIMELINE.md)
 
 | 路径 | 职责 |
 |---|---|

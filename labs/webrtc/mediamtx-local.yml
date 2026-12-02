@@ -1,0 +1,16 @@
+# 本机实验端口。WHIP 与浏览器播放都由本机 MediaMTX 处理。
+rtsp: false
+rtmp: false
+hls: false
+srt: false
+moq: false
+webrtcAddress: 127.0.0.1:18889
+webrtcLocalUDPAddress: 127.0.0.1:18189
+webrtcIPsFromInterfaces: false
+webrtcAdditionalHosts: [127.0.0.1]
+paths:
+  miniclip:
+    source: publisher
+  miniclip-screen:
+    source: publisher
+    overridePublisher: false

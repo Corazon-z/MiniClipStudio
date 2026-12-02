@@ -1,6 +1,4 @@
-// 这里为S05制作可定位的已知NUT素材。H.264用固定GOP和B帧，让测试必须从关键帧前置解码。
-// 视频PTS由我们逐帧设置，灰度与帧编号一一对应；两条音轨的不同频率用来发现选错轨或seek后混入旧声音。
-// ShortAudio只写2秒音频而保留4秒画面，专门验证音频先结束时，播放器仍能补静音并走完视频时间。
+// 用途：生成内容和时间已知的音视频预览素材。
 #define NOMINMAX
 #include "PreviewFixtures.h"
 #include "../../src/media/ffmpeg/FfmpegSupport.h"
@@ -20,7 +18,12 @@ constexpr int FrameCount = 100;
 struct FixtureResources {
     AVFormatContext* output = nullptr;
     AVCodecContext* encoder = nullptr;
-    // 生成成功或异常退出都归还编码器、打开的文件和容器；明确写尾成功仍由主流程检查。
+
+    /**
+     * 功能：释放测试素材的编码器、文件和封装上下文。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~FixtureResources() {
         avcodec_free_context(&encoder);
         if (output) {
@@ -30,13 +33,25 @@ struct FixtureResources {
     }
 };
 
-// VFR前98帧交替20/60ms，末两帧40ms，让整个视频仍恰好4秒，尾帧也可由25fps后备时长验证。
+/**
+ * 功能：按测试帧序号计算恒定或可变帧率的画面时间。
+ * 参数：index — 元素下标，从0开始。
+ * 参数：variableRate — 是否使用交替帧间隔，构造可变帧率素材。
+ * 返回：该测试帧的微秒时间戳。
+ */
 int64_t PictureTime(int index, bool variableRate) {
     if (!variableRate || index >= 98) return index * 2;
     return (index / 2) * 4 + (index % 2);
 }
 
-// PCM轨道直接写已知样本，按写头后的实际time_base换算。第二轨频率不同，不能误选成主音轨。
+/**
+ * 功能：向测试容器写入一块位置和内容已知的PCM。
+ * 参数：output — 借用的测试素材封装上下文。
+ * 参数：streamIndex — 源轨道编号；-1表示仅探测，不创建该轨解码器。
+ * 参数：block — 本次写入的测试音频块编号。
+ * 参数：delayFirstTrack — 是否将首音轨的起点后移。
+ * 返回：无返回值。
+ */
 void WriteAudioFixture(AVFormatContext* output, int streamIndex, int block, bool delayFirstTrack) {
     Packet packet = NewPacket();
     Check(av_new_packet(packet.get(), 1764 * 2), "Allocate preview fixture audio packet");
@@ -55,8 +70,12 @@ void WriteAudioFixture(AVFormatContext* output, int streamIndex, int block, bool
 }
 }
 
-// 先创建视频/音轨和写容器头，再按已知PTS送100帧；编码器重排后的包仍按原PTS找回各帧真实时长。
-// 统一加0.5秒保证所有DTS非负，避免封装器为负时间自动平移；读取后的公共origin仍由产品按元数据确定。
+/**
+ * 功能：生成多GOP、可变帧率或音轨延迟等预览测试素材。
+ * 参数：file — 新测试素材的输出路径，不应已存在。
+ * 参数：kind — 需要生成的测试素材类型。
+ * 返回：无返回值。
+ */
 void MakePreviewFixture(const std::wstring& file, PreviewFixtureKind kind) {
     if (std::filesystem::exists(file)) throw std::runtime_error("Preview fixture already exists");
     const bool withAudio = kind != PreviewFixtureKind::SilentVideo;
@@ -113,7 +132,13 @@ void MakePreviewFixture(const std::wstring& file, PreviewFixtureKind kind) {
     const int64_t offset = av_rescale_q(500000, Microseconds, VideoTimeBase);
 
     // send_frame之后反复取包；按原PTS补duration，再给PTS/DTS一起加偏移，不能破坏编码器的解码顺序。
-    auto receive = [&]() {
+    auto receive =
+    /**
+     * 功能：取尽当前编码包，换算时间后写入输出。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：AVERROR(EAGAIN)或AVERROR_EOF等接收状态；其他失败抛异常。
+     */
+    [&]() {
         for (;;) {
             const int code = avcodec_receive_packet(encoder, packet.get());
             if (code == AVERROR(EAGAIN) || code == AVERROR_EOF) return code;

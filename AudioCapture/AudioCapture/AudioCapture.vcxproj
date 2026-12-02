@@ -210,12 +210,34 @@
     <ClCompile Include="..\..\src\platform\windows\output\VideoSurface.cpp" />
     <ClInclude Include="..\..\apps\desktop\VideoPreviewWindow.h" />
     <ClCompile Include="..\..\apps\desktop\VideoPreviewWindow.cpp" />
+    <ClInclude Include="..\..\apps\desktop\EditorWindow.h" />
+    <ClCompile Include="..\..\apps\desktop\EditorWindow.cpp" />
+    <ClInclude Include="..\..\apps\desktop\TimelineStrip.h" />
+    <ClCompile Include="..\..\apps\desktop\TimelineStrip.cpp" />
+    <ClInclude Include="..\..\src\project\EditorProject.h" />
+    <ClCompile Include="..\..\src\project\EditorProject.cpp" />
+    <ClCompile Include="..\..\src\timeline\SingleTrack.cpp" />
+    <ClInclude Include="..\..\src\timeline\SingleTrack.h" />
+    <ClCompile Include="..\..\src\timeline\ClipHistory.cpp" />
+    <ClInclude Include="..\..\src\timeline\ClipHistory.h" />
+    <ClCompile Include="..\..\src\timeline\TimelineGeometry.cpp" />
+    <ClInclude Include="..\..\src\timeline\TimelineGeometry.h" />
+    <ClCompile Include="..\..\src\export\TimelineExport.cpp" />
+    <ClInclude Include="..\..\src\export\TimelineExport.h" />
+    <ClCompile Include="..\..\src\export\TimelinePreview.cpp" />
+    <ClInclude Include="..\..\src\export\TimelinePreview.h" />
+    <ClCompile Include="..\..\src\media\encode\Mp4TrackEncoder.cpp" />
+    <ClInclude Include="..\..\src\media\encode\Mp4TrackEncoder.h" />
+    <ClInclude Include="..\..\src\persistence\EditorProjectFile.h" />
+    <ClCompile Include="..\..\src\persistence\EditorProjectFile.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\src\platform\windows\capture\CameraCatalog.h" />
     <ClCompile Include="..\..\src\platform\windows\capture\CameraCatalog.cpp" />
     <ClInclude Include="..\..\src\capture\camera\CameraCapture.h" />
     <ClCompile Include="..\..\src\capture\camera\CameraCapture.cpp" />
+    <ClInclude Include="..\..\src\media\stream\WhipVideoPublisher.h" />
+    <ClCompile Include="..\..\src\media\stream\WhipVideoPublisher.cpp" />
     <ClInclude Include="..\..\src\capture\session\CameraSession.h" />
     <ClCompile Include="..\..\src\capture\session\CameraSession.cpp" />
     <ClInclude Include="..\..\apps\desktop\CameraWindow.h" />

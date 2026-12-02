@@ -1,12 +1,14 @@
-﻿// 这个文件定义S00录音使用的麦克风目录。窗口的后台枚举任务和录音CLI调用
-// ListAudioDevices获取设备标识/描述；它们是复制后的字符串，不再依赖FFmpeg清单。
-// 这里只列输入设备，S04播放使用的默认扬声器不在这份清单里。
+﻿// 用途：查询音频输入设备，返回自有设备清单。
 #pragma once
 #include <string>
 #include <vector>
 namespace miniclip {
 struct AudioDevice { std::string name, description; };
-// 查询DirectShow输入源，按媒体类型挑出可录音设备，并复制其标识与显示名称。
-// RecordingController或CLI得到返回值后即可使用自己的清单；查询失败抛异常，不会开始录音。
+
+/**
+ * 功能：查询DirectShow音频设备，并复制名称和描述。
+ * 参数：无。
+ * 返回：自有设备列表；字符串不依赖FFmpeg清单的寿命。
+ */
 std::vector<AudioDevice> ListAudioDevices();
 }

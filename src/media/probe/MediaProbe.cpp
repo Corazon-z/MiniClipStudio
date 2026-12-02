@@ -1,7 +1,4 @@
-﻿// S01在这里读取媒体文件的容器、音视频轨道和编码参数，再把这些“文件说明”整理成报告。
-// 窗口后台任务和CLI共用ProbeMediaFile；它用libavformat的open_input/find_stream_info打开并识别文件，
-// 再由ReadStreamInformation复制每轨参数。调用方拿到MediaInfo后，另外调用FormatMediaInfo显示文字。
-// FFmpeg输入只在本次调用中存在；报告保存的是复制的数据，不依赖文件保持打开，也不代表已完整解码。
+﻿// 用途：探测媒体容器与轨道参数，并将结果排成文字。
 #include "MediaProbe.h"
 #include "../ffmpeg/FfmpegSupport.h"
 #include <chrono>
@@ -17,32 +14,61 @@ struct ProbeReadState {
     const std::atomic<bool>* cancel;
     std::chrono::steady_clock::time_point deadline;
 };
-// FFmpeg读文件时会通过这个中断回调询问是否继续；它检查停止标志和期限，只返回判断，不抛异常或释放资源。
+
+/**
+ * 功能：向FFmpeg报告媒体探测是否应取消或超时。
+ * 参数：opaque — 登记回调时附带的借用上下文指针；回调不能释放它。
+ * 返回：非0表示应中断输入，0表示继续。
+ */
 int InterruptProbe(void* opaque) {
     const auto* state = static_cast<const ProbeReadState*>(opaque);
     return (state->cancel && state->cancel->load()) ||
         std::chrono::steady_clock::now() >= state->deadline;
 }
-// ProbeMediaFile在耗时操作前后调用它，把“用户叫停”和“超过期限”转换成不同异常，避免笼统报成读取失败。
+
+/**
+ * 功能：检查媒体探测的取消标志和截止时间。
+ * 参数：state — 待检查的播放状态或探测控制信息。
+ * 返回：无返回值。
+ */
 void CheckProbeState(const ProbeReadState& state) {
     if (state.cancel && state.cancel->load()) throw MediaProbeCancelled();
     if (std::chrono::steady_clock::now() >= state.deadline)
         throw std::runtime_error("Media probe timed out / 媒体探测超时");
 }
-// 容器和轨道时长都通过它换算：duration是时间格数，time_base是每格几秒，相乘便得到秒数。
-// 文件未提供时长或单位无效时返回nullopt表示未知，不能用0秒代替。
+
+/**
+ * 功能：将有效的时间值转换为可选秒数。
+ * 参数：duration — 以unit为单位的时长。
+ * 参数：unit — 时间单位，每一格对应多少秒。
+ * 返回：有效秒数；未知或非法时间为nullopt。
+ */
 std::optional<double> ReadDuration(int64_t duration, AVRational unit) {
     if (duration == AV_NOPTS_VALUE || duration < 0 || unit.num <= 0 || unit.den <= 0) return std::nullopt;
     return duration * av_q2d(unit);
 }
-// 探测结果只采信大于0的码率，也就是每秒比特数；0或负值按“未提供”处理，保留为可选值。
+
+/**
+ * 功能：保留正码率，缺失或非法值转为未知。
+ * 参数：value — 源码率，bit/s；非正数表示未知。
+ * 返回：正码率（bit/s）；未知或非法值为nullopt。
+ */
 std::optional<int64_t> ReadBitRate(int64_t value) {
     return value > 0 ? std::optional<int64_t>(value) : std::nullopt;
 }
-// ReadStreamInformation用它复制有理数的分子分母，保留时间单位和帧率的原始精度，不在这里猜未知值。
+
+/**
+ * 功能：将FFmpeg分数复制为自有的可选数值。
+ * 参数：value — 待转换或检查的值。
+ * 返回：有效分数的自有副本，无效分数保持未知。
+ */
 MediaRational CopyRational(AVRational value) { return {value.num, value.den}; }
-// ProbeMediaFile为每条轨道调用它，从AVStream及其codecpar中抄出编码、时长、格式等参数。
-// 音轨再取采样率/声道，视频轨再取尺寸/帧率；返回自己的字符串和数字，不把库内地址带出文件会话。
+
+/**
+ * 功能：复制单条轨道的编码、时间及音视频参数。
+ * 参数：stream — 借用的轨道，用于读取参数或时间基。
+ * 返回：不借用AVStream内存的轨道信息副本。
+ */
 MediaStreamInfo ReadStreamInformation(const AVStream* stream) {
     MediaStreamInfo info;
     const AVCodecParameters* parameters = stream->codecpar; // 借用，不单独释放
@@ -79,20 +105,46 @@ MediaStreamInfo ReadStreamInformation(const AVStream* stream) {
     }
     return info;
 }
-// FormatMediaInfo显示名称时调用它，空字符串统一写成“未知”，避免把缺失信息显示为空白。
+
+/**
+ * 功能：保留已知文字，空字符串显示为未知。
+ * 参数：value — 待转换或排版的UTF-8文字。
+ * 返回：排版后的自有字符串；缺失数据标记为未知。
+ */
 std::string KnownText(const std::string& value) { return value.empty() ? "未知" : value; }
-// 报告中的采样率、尺寸等可选整数由它转成文字；有数值就显示，没有就写“未知”，与数字0分开。
+
+/**
+ * 功能：把可选数值排成文字，缺失时显示未知。
+ * 参数：value — 待转换或检查的值。
+ * 返回：排版后的自有字符串；缺失数据标记为未知。
+ */
 std::string Number(const std::optional<int>& value) { return value ? std::to_string(*value) : "未知"; }
-// FormatMediaInfo用它给码率加bit/s单位；这里只排文字，不执行音频重采样或修改文件。
+
+/**
+ * 功能：将可选码率排成文字。
+ * 参数：value — 待转换或检查的值。
+ * 返回：排版后的自有字符串；缺失数据标记为未知。
+ */
 std::string Rate(const std::optional<int64_t>& value) { return value ? std::to_string(*value) + " bit/s" : "未知"; }
-// 把报告中的时长统一显示为秒并保留6位小数；文件没提供时长时仍写“未知”。
+
+/**
+ * 功能：将可选时长排成秒数文字。
+ * 参数：value — 待转换或检查的值。
+ * 返回：排版后的自有字符串；缺失数据标记为未知。
+ */
 std::string Duration(const std::optional<double>& value) {
     if (!value) return "未知";
     std::ostringstream text;
     text << std::fixed << std::setprecision(6) << *value << " s";
     return text.str();
 }
-// 报告用它显示时间单位和帧率：先确认分子分母有效，再保留分数；帧率还额外显示每秒多少帧的近似值。
+
+/**
+ * 功能：把时间基或帧率分数排成易读文字。
+ * 参数：value — 待转换或检查的值。
+ * 参数：frameRate — 是否额外显示分数所表示的每秒帧数。
+ * 返回：排版后的自有字符串；缺失数据标记为未知。
+ */
 std::string Rational(MediaRational value, bool frameRate) {
     if (value.numerator <= 0 || value.denominator <= 0) return "未知";
     std::ostringstream text;
@@ -101,10 +153,14 @@ std::string Rational(MediaRational value, bool frameRate) {
         << static_cast<double>(value.numerator) / value.denominator << " frame/s)";
     return text.str();
 }
-} // 内部辅助函数不暴露给其他文件
-// 窗口后台任务或--probe命令从这里进入S01。先检查停止请求和本地路径，再用libavformat打开并识别文件。
-// 容器信息直接复制，每条轨道交ReadStreamInformation读取；返回前InputResources自动关闭文件，报告仍然有效。
-// 中断回调和阶段后的CheckProbeState共同区分取消、超时与真正的媒体读取错误。
+}
+
+/**
+ * 功能：打开媒体文件，探测并复制容器及各轨道信息。
+ * 参数：path — 本地输入文件路径（Windows宽字符串）。
+ * 参数：cancel — 借用的取消标志；为true时取消；空指针表示不监听。
+ * 返回：自有媒体信息；关闭输入后仍可使用。
+ */
 MediaInfo ProbeMediaFile(const std::wstring& path, const std::atomic<bool>* cancel) {
     ProbeReadState state{cancel, std::chrono::steady_clock::now() + std::chrono::seconds(15)};
     CheckProbeState(state);
@@ -139,8 +195,12 @@ MediaInfo ProbeMediaFile(const std::wstring& path, const std::atomic<bool>* canc
     }
     return info; // 字符串/数字已经复制；input析构关闭文件，报告仍然有效
 }
-// 窗口和CLI拿到探测结果后调用它，先排文件总信息，再遍历轨道，分别补充声音或画面的专有参数。
-// KnownText、Duration和Rational等辅助函数统一处理单位与未知值；这里只生成UTF-8文字，不重新读取文件。
+
+/**
+ * 功能：把探测结果排成可在窗口或控制台显示的文字。
+ * 参数：info — 自有媒体信息，包括容器和轨道参数。
+ * 返回：含中文字段说明的UTF-8文字。
+ */
 std::string FormatMediaInfo(const MediaInfo& info) {
     std::ostringstream text;
     text << "File (文件): " << info.path << '\n'

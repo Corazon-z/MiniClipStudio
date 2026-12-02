@@ -1,10 +1,17 @@
-// 这个文件实现S05的软件画面呈现：VideoPreviewWindow在GUI线程的WM_PAINT里调用它，
-// 将PreviewPicture的自有BGRA数据交给StretchDIBits，保持比例并把剩余区域填成黑色。
+// 用途：用GDI绘制BGRA画面，并通过内存双缓冲减少闪白。
 #include "VideoSurface.h"
 #include <algorithm>
 #include <limits>
 
 namespace miniclip {
+/**
+ * 功能：只填充视频区以外的窗口背景，保留视频区内容。
+ * 参数：target — 借用的目标绘图DC。
+ * 参数：client — 窗口客户区矩形。
+ * 参数：viewport — 需要保留的视频区域矩形。
+ * 参数：background — 背景画刷，函数只借用，不释放。
+ * 返回：绘制及恢复DC状态均成功时为true，否则false。
+ */
 bool ClearAroundPreview(HDC target, const RECT& client, const RECT& viewport, HBRUSH background) {
     if (!target || !background) return false;
     const int saved = SaveDC(target);
@@ -14,14 +21,31 @@ bool ClearAroundPreview(HDC target, const RECT& client, const RECT& viewport, HB
     const bool restored = RestoreDC(target, saved) != FALSE;
     return filled && restored;
 }
+/**
+ * 功能：恢复原GDI对象，释放内存DC和位图。
+ * 参数：无。
+ * 返回：无（析构函数）。
+ */
 BufferedVideoSurface::~BufferedVideoSurface() { Release(); }
-// 位图仍被选入DC时不能直接删除；先恢复DC原对象，再归还本模块的资源。
+
+/**
+ * 功能：恢复原GDI对象，并释放自有位图和内存DC。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void BufferedVideoSurface::Release() {
     if (memory_ && original_ && original_ != HGDI_ERROR) SelectObject(memory_, original_);
     if (bitmap_) DeleteObject(bitmap_);
     if (memory_) DeleteDC(memory_);
     memory_ = nullptr; bitmap_ = nullptr; original_ = nullptr; width_ = height_ = 0;
 }
+/**
+ * 功能：按目标尺寸创建或复用内存绘图缓冲。
+ * 参数：target — 借用的目标绘图DC。
+ * 参数：width — 宽度，像素。
+ * 参数：height — 高度，像素。
+ * 返回：缓冲区可用时为true，创建失败时为false。
+ */
 bool BufferedVideoSurface::Resize(HDC target, int width, int height) {
     if (memory_ && width == width_ && height == height_) return true;
     Release();
@@ -38,7 +62,14 @@ bool BufferedVideoSurface::Resize(HDC target, int width, int height) {
     if (!original_ || original_ == HGDI_ERROR) { Release(); return false; }
     width_ = width; height_ = height; return true;
 }
-// 失败的清屏/像素校验只发生在后台画布，成功后才把完整内容交给窗口。
+
+/**
+ * 功能：在内存中画完整视频，再一次性复制到窗口。
+ * 参数：target — 借用的目标绘图DC。
+ * 参数：bounds — 目标绘制矩形。
+ * 参数：picture — 待显示或检查的自有BGRA画面；指针形式为空时仅清背景。
+ * 返回：绘制成功或零面积无需绘制时为true，输入或GDI失败时为false。
+ */
 bool BufferedVideoSurface::Draw(HDC target, const RECT& bounds, const PreviewPicture* picture) {
     if (!target) return false;
     const int64_t width = int64_t{bounds.right} - bounds.left, height = int64_t{bounds.bottom} - bounds.top;
@@ -48,7 +79,14 @@ bool BufferedVideoSurface::Draw(HDC target, const RECT& bounds, const PreviewPic
     if (!DrawPreviewPicture(memory_, RECT{0, 0, width_, height_}, picture)) return false;
     return BitBlt(target, bounds.left, bounds.top, width_, height_, memory_, 0, 0, SRCCOPY) != FALSE;
 }
-// 预览窗WM_PAINT和离屏测试都从这里清屏并绘图；先验证自有BGRA数据，再用top-down DIB居中等比缩放。
+
+/**
+ * 功能：清黑底并保持比例绘制BGRA画面。
+ * 参数：target — 借用的目标绘图DC。
+ * 参数：bounds — 目标绘制矩形。
+ * 参数：picture — 待显示或检查的自有BGRA画面；指针形式为空时仅清背景。
+ * 返回：绘制成功或零面积无需绘制时为true，否则false。
+ */
 bool DrawPreviewPicture(HDC target, const RECT& bounds, const PreviewPicture* picture) {
     if (!target) return false;
     const int64_t width = static_cast<int64_t>(bounds.right) - bounds.left;

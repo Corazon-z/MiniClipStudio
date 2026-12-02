@@ -1,6 +1,4 @@
-// Mp4Output是项目为S03编写的输出模块。ExportMp4创建它，TranscodeTrack把编码包交给它，
-// 再由libavformat组织成MP4。实际文件由本模块独占创建，通过自定义AVIO把FFmpeg写入接到Windows文件句柄。
-// ExportMp4最后依次Finish、检查取消并Publish，先完成临时文件再发布；S04播放不使用这个输出文件模块。
+// 用途：写入MP4草稿，完成收尾后安全发布正式文件。
 #pragma once
 #include "../ffmpeg/FfmpegSupport.h"
 
@@ -9,35 +7,101 @@ namespace miniclip {
 // Context仅借用；编码轨道不能释放它或pb。必须先销毁轨道，再销毁本对象。
 class Mp4Output {
 public:
-    // ExportMp4创建输出时，用CREATE_NEW独占建临时文件，再把Write/Seek回调接入FFmpeg的AVIO。
-    // 文件或IO只完成部分初始化也会清理，不能留下无人管理的句柄或缓冲。
+
+    /**
+     * 功能：独占创建MP4草稿，并连接FFmpeg自定义文件IO。
+     * 参数：destination — 新输出文件的路径；不得覆盖已有文件。
+     * 返回：无（构造函数）。
+     */
     explicit Mp4Output(const std::wstring& destination);
-    // ExportMp4离开作用域时执行Cleanup，归还资源并清除未发布临时文件，不自动补做发布。
+
+    /**
+     * 功能：释放文件和封装资源，删除尚未发布的草稿。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~Mp4Output();
-    // 文件、IO和容器只能归一个会话所有，不能复制后重复清理。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     Mp4Output(const Mp4Output&) = delete;
-    // 赋值同样不能复制文件句柄与缓冲所有权。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     Mp4Output& operator=(const Mp4Output&) = delete;
-    // TranscodeTrack借用这个上下文创建输出流；轨道不能释放它或pb，也不能比Mp4Output活得更久。
+
+    /**
+     * 功能：取得MP4封装上下文，供编码轨道借用。
+     * 参数：无。
+     * 返回：借用的输出上下文，不能释放其自身或pb。
+     */
     AVFormatContext* Context() const { return format_; }
-    // ExportMp4在各轨道参数就绪后写MP4头，之后TranscodeTrack才能把编码包交进来。
+
+    /**
+     * 功能：将已配置的输出轨道写入MP4文件头。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void WriteHeader();
-    // TranscodeTrack已编码并换算好时间的包由这里交错写入MP4，只能在写头之后、Finish之前调用。
-    // 包对象仍归调用者；av_interleaved_write_frame会消费包内容引用，不能把对象所有权也一起转交。
+
+    /**
+     * 功能：把编码包按轨道时间交错写入MP4。
+     * 参数：packet — 包对象归调用方；封装器会消费其中的内容引用。
+     * 返回：无返回值。
+     */
     void WritePacket(AVPacket* packet);
-    // ExportMp4排完所有轨道后调用Finish，写尾、刷新FFmpeg/系统缓冲、记录文件大小并关句柄。
-    // 此时只完成临时文件，调用方还可检查取消，再决定是否Publish。
+
+    /**
+     * 功能：写MP4尾部、刷新缓冲并关闭草稿，等待Publish。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void Finish();
-    // ExportMp4确认任务未取消后，把已Finish的临时文件不覆盖改名；目标已存在就报错。
+
+    /**
+     * 功能：将已完成的草稿改为目标文件名，拒绝覆盖已有文件。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void Publish();
-    // ExportMp4用Finish记录的最终字节数填写导出指标，这不是正在增长的实时文件大小。
+
+    /**
+     * 功能：读取收尾后记录的最终文件字节数。
+     * 参数：无。
+     * 返回：已Finish的临时文件字节数，尚未Finish时为0。
+     */
     uint64_t Bytes() const { return bytes_; }
 private:
-    // FFmpeg的AVIO通过Write写本次字节；回调只能返回长度/负错误码，不能让C++异常穿过C接口。
+
+    /**
+     * 功能：将FFmpeg给出的字节写入自有草稿文件。
+     * 参数：opaque — 登记回调时附带的借用上下文指针；回调不能释放它。
+     * 参数：data — 待写入的字节缓冲，只在本次回调中借用。
+     * 参数：size — 本次写入字节数。
+     * 返回：写入字节数；短写或失败返回AVERROR(EIO)。
+     */
     static int Write(void* opaque, const uint8_t* data, int size);
-    // FFmpeg封装器通过Seek查询大小或重新定位，以便回填MP4说明；失败同样只返回错误码。
+
+    /**
+     * 功能：为FFmpeg文件IO移动字节位置，或查询文件大小。
+     * 参数：opaque — 登记回调时附带的借用上下文指针；回调不能释放它。
+     * 参数：offset — 文件定位的字节偏移。
+     * 参数：whence — 定位基准，或AVSEEK_SIZE大小查询标志。
+     * 返回：新字节位置或文件大小；失败返回负FFmpeg错误码。
+     */
     static int64_t Seek(void* opaque, int64_t offset, int whence);
-    // 构造失败或析构时统一释放容器、AVIO和句柄，只删除本会话拥有且未发布的临时文件。
+
+    /**
+     * 功能：释放已取得的资源；允许部分初始化状态，不向外抛异常。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void Cleanup() noexcept;
     std::wstring destination_, temporary_;
     HANDLE file_ = INVALID_HANDLE_VALUE;

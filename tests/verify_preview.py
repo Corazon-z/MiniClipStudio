@@ -20,6 +20,16 @@ report = {'passed': False, 'device_requested': args.with_device, 'cases': [], 'm
 
 
 def run(program, arguments, expected=0, timeout=60):
+    """运行测试命令，检查退出码，并记录或返回输出。
+
+    参数：
+        program：要运行的程序路径。
+        arguments：传给测试程序的参数列表。
+        expected：预期退出码。
+        timeout：子进程超时秒数。
+    返回：
+        检查通过后的标准输出文字；部分脚本还合并标准错误。
+    """
     command = [str(program), *map(str, arguments)]
     started = time.perf_counter()
     result = subprocess.run(command, capture_output=True, encoding='utf-8', errors='replace', timeout=timeout)
@@ -32,6 +42,14 @@ def run(program, arguments, expected=0, timeout=60):
 
 def tone_strength(values, frequency):
     # 中间0.25秒排除转换启动；双声道都从真实转换输出读取，不以文件扩展名猜格式。
+    """计算48kHz双声道PCM左声道的目标频率强度。
+
+    参数：
+        values：48kHz双声道交错PCM样本。
+        frequency：要分析的目标频率，Hz。
+    返回：
+        归一化后的目标频率强度。
+    """
     channel = values[2400 * 2:14400 * 2:2]
     real = sum(x * math.cos(2 * math.pi * frequency * i / 48000) for i, x in enumerate(channel))
     imag = sum(x * math.sin(2 * math.pi * frequency * i / 48000) for i, x in enumerate(channel))

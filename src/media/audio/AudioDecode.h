@@ -1,6 +1,4 @@
-// 这个项目模块负责S04的文件音频解码，AudioPlayer::Produce在生产线程调用DecodeAudioFile。它打开首条音轨、
-// 还原声音样本，再用libswresample统一为48kHz双声道float，按L,R,L,R…排列后分块交回。
-// 它不操作窗口、播放队列或声卡；这几项分别由入口、AudioPlayer和WasapiOutput负责。
+// 用途：将首音轨解码为48kHz双声道float PCM，分块交给播放器。
 #pragma once
 #include <array>
 #include <atomic>
@@ -22,12 +20,23 @@ struct AudioDecodeResult {
     int64_t frames = 0;
 };
 struct PlaybackCancelled : std::runtime_error {
-    // 检查到停止请求时构造此异常，让播放层区分用户叫停与文件/解码失败。
+
+    /**
+     * 功能：创建音频播放取消的专用异常。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     PlaybackCancelled() : std::runtime_error("Audio playback stopped / 已停止播放") {}
 };
-// AudioPlayer::Produce调用它读取本地首音轨；打开/探测后反复读包、解码、重采样，每1024帧交给consume。
-// 文件末尾先排出解码器和重采样器的剩余样本，再交最后短块，返回选中轨道和累计输出帧数。
-// 所有操作和回调都在调用线程同步执行；stop仅借用，PCM块按值交出，不借用FFmpeg帧缓冲。
+
+/**
+ * 功能：把文件首音轨转换为48kHz双声道float PCM，分块交付。
+ * 参数：file — 本地输入文件路径（Windows宽字符串）。
+ * 参数：stop — 共享停止标志；true表示应结束当前工作。
+ * 参数：consume — 同步接收自有PCM块或画面的回调；抛异常可终止处理。
+ * 返回：实际输出的PCM音频帧总数等解码结果。
+ * 注意：同步在调用线程执行耗时工作；GUI应交给后台会话调用。
+ */
 AudioDecodeResult DecodeAudioFile(const std::wstring& file, const std::atomic<bool>& stop,
     const std::function<void(PcmBlock)>& consume);
 }

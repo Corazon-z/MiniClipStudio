@@ -11,11 +11,20 @@ import time
 
 
 def send_to_private_console(pid, control_break):
+    """只向本测试新建的独立控制台发送Ctrl+C或Ctrl+Break。
+
+    参数：
+        pid：仅由本测试启动的目标进程ID。
+        control_break：true发送Ctrl+Break，否则发送Ctrl+C。
+    返回：
+        无返回值；检查失败抛异常。
+    """
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.FreeConsole()
     if not kernel.AttachConsole(int(pid)):
         raise ctypes.WinError(ctypes.get_last_error())
     handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+    # 控制台lambda：参数event为事件类型；返回True表示发送器自行处理。
     handler = handler_type(lambda event: True)
     if not kernel.SetConsoleCtrlHandler(handler, True):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -46,6 +55,14 @@ startup.wShowWindow = 0
 
 
 def run(command, private_console=False):
+    """运行测试命令，检查退出码，并记录或返回输出。
+
+    参数：
+        command：包含程序路径的完整命令列表。
+        private_console：是否为子进程建立独立控制台。
+    返回：
+        检查通过后的标准输出文字；部分脚本还合并标准错误。
+    """
     result = subprocess.run(list(map(str, command)), capture_output=True, encoding='utf-8', errors='replace',
                             timeout=45, creationflags=subprocess.CREATE_NEW_CONSOLE if private_console else 0,
                             startupinfo=startup if private_console else None)
@@ -71,6 +88,14 @@ try:
                     user.EnumWindows.argtypes = [enum_type, wintypes.LPARAM]
                     user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
                     def owns_window(window, unused):
+                        """检查枚举到的窗口是否属于本测试子进程。
+
+                        参数：
+                            window：枚举回调收到的窗口句柄。
+                            unused：Windows回调附加参数，本测试不使用。
+                        返回：
+                            始终为True，让Windows继续枚举；匹配结果写入外层found。
+                        """
                         pid = wintypes.DWORD()
                         user.GetWindowThreadProcessId(window, ctypes.byref(pid))
                         if pid.value == process.pid:

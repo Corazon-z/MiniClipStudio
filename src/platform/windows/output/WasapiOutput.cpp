@@ -1,6 +1,4 @@
-// 这里实现S04播放的Windows设备输出，AudioPlayer::Run先创建对象初始化COM并Open默认端点，
-// 随后按实际容量和padding调用Write、Start、Wait，将AudioDecode准备好的PCM交给WASAPI共享音频引擎。
-// 暂停只停止消费并保留位置；最终结束或失败时析构才释放本会话。文件解码和线程队列仍在上层，不混入设备适配代码。
+// 用途：通过WASAPI共享模式输出PCM，并读取设备时钟。
 #include "WasapiOutput.h"
 #include "../../../media/audio/AudioDecode.h"
 #include <cmath>
@@ -11,7 +9,13 @@
 
 namespace miniclip {
 namespace {
-// 各WASAPI/COM调用用CheckWindows检查HRESULT，失败时连同操作阶段和错误码抛给AudioPlayer报告。
+
+/**
+ * 功能：检查Windows音频接口返回码，失败时抛异常。
+ * 参数：result — Windows API返回的HRESULT。
+ * 参数：stage — 失败时附带的操作名称。
+ * 返回：无返回值。
+ */
 void CheckWindows(HRESULT result, const char* stage) {
     if (SUCCEEDED(result)) return;
     char text[240]{};
@@ -19,23 +23,34 @@ void CheckWindows(HRESULT result, const char* stage) {
     throw std::runtime_error(text);
 }
 }
-// AudioPlayer::Run在消费线程构造输出对象时，调用CoInitializeEx初始化该线程的COM环境。
-// 其他线程已初始化COM也不能代替这里；成功返回（含S_FALSE）都需要析构时匹配CoUninitialize。
+
+/**
+ * 功能：初始化当前线程的COM音频环境。
+ * 参数：无。
+ * 返回：无（构造函数）。
+ */
 WasapiOutput::WasapiOutput() {
     CheckWindows(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "Initialize playback COM");
     comInitialized_ = true;
 }
-// Run正常或异常退出时先停AudioClient，再释放RenderClient等COM接口、关闭事件，最后CoUninitialize。
-// 必须先用完接口再退出它依赖的COM环境；析构不向外抛异常，正常暂停路径的返回值由Pause检查。
+
+/**
+ * 功能：停止设备并释放WASAPI接口、事件和COM环境。
+ * 参数：无。
+ * 返回：无（析构函数）。
+ */
 WasapiOutput::~WasapiOutput() {
     if (client_ && started_) client_->Stop(); // 析构不抛异常；正常路径Pause会检查返回值。
     clock_.Reset(); render_.Reset(); client_.Reset(); device_.Reset(); enumerator_.Reset();
     if (ready_) CloseHandle(ready_);
     if (comInitialized_) CoUninitialize();
 }
-// Run开始播放前调用Open：CoCreateInstance取得枚举器，GetDefaultAudioEndpoint找到默认播放端点，
-// Activate取得IAudioClient，再以float48k/stereo共享格式Initialize，最后设置事件并读取实际容量/RenderClient。
-// 这是应用提交格式，Windows共享引擎负责与设备混音格式之间的兼容转换，不假定物理声卡一定运行48k双声道。
+
+/**
+ * 功能：打开默认播放设备，建立共享模式音频缓冲及事件。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void WasapiOutput::Open() {
     if (client_) throw std::logic_error("WASAPI output already open");
     CheckWindows(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
@@ -61,16 +76,26 @@ void WasapiOutput::Open() {
     if (!capacity_ || capacity_ > PlaybackRate * 2) throw std::runtime_error("Unexpected playback device buffer capacity");
     CheckWindows(client_->GetService(IID_PPV_ARGS(render_.GetAddressOf())), "Get audio render client");
 }
-// Run每轮调用GetCurrentPadding读取设备尚未消费的帧数，并核对它不超过实际容量。
-// 用总容量减去这个值才是可写空间，不能把已经提交但未消费的位置覆盖掉。
+
+/**
+ * 功能：读取设备中仍等待播放的音频帧数。
+ * 参数：无。
+ * 返回：设备尚未消费的音频帧数。
+ */
 UINT32 WasapiOutput::Padding() const {
     UINT32 padding = 0;
     CheckWindows(client_->GetCurrentPadding(&padding), "Read queued device frames");
     if (padding > capacity_) throw std::runtime_error("Invalid device padding");
     return padding;
 }
-// Run已根据padding算好空位后，Write通过GetBuffer借设备缓冲，逐样本乘软件增益，再ReleaseBuffer提交。
-// 非有限值归零、过载值钳到[-1,1]；这里只接收已经解码的PCM，不负责选文件或解码编码包。
+
+/**
+ * 功能：将双声道float样本按指定音量写入设备缓冲。
+ * 参数：samples — 借用的48kHz双声道float样本缓冲。
+ * 参数：frames — 本次提交的音频帧数，每帧包含两个声道。
+ * 参数：volume — 音量增益，0为静音、1为原音量。
+ * 返回：无返回值。
+ */
 void WasapiOutput::Write(const float* samples, UINT32 frames, float volume) {
     BYTE* bytes = nullptr;
     CheckWindows(render_->GetBuffer(frames, &bytes), "Acquire device buffer");
@@ -82,23 +107,40 @@ void WasapiOutput::Write(const float* samples, UINT32 frames, float volume) {
     }
     CheckWindows(render_->ReleaseBuffer(frames, 0), "Submit playback samples");
 }
-// Run在首次提交样本或暂停恢复后启动AudioClient；已启动时不重复调用，让设备继续消费保留的缓冲。
+
+/**
+ * 功能：启动Windows音频设备消费缓冲数据。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void WasapiOutput::Start() {
     if (!started_) { CheckWindows(client_->Start(), "Start playback device"); started_ = true; }
 }
-// Run响应暂停或自然结束时调用IAudioClient::Stop，保留接口与缓冲；暂停恢复不会从头解码。
-// AudioPlayer::Stop则是终止整次会话的请求，Run随后退出并析构本对象，二者不能混为一谈。
+
+/**
+ * 功能：暂停设备消费，保留尚未播放的缓冲数据。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void WasapiOutput::Pause() {
     if (started_) { CheckWindows(client_->Stop(), "Pause playback device"); started_ = false; }
 }
-// 当前块已交完或设备没有空位时，Run在这里用WaitForSingleObject等事件，最多10ms返回一次。
-// 事件或正常超时都让外层重新读取padding并检查控制请求，等待失败则抛异常；不能把这个10ms当作整次停止耗时。
+
+/**
+ * 功能：短时等待设备缓冲事件，随后让调用者重新检查状态。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void WasapiOutput::Wait() {
     const DWORD result = WaitForSingleObject(ready_, 10);
     if (result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT) throw std::runtime_error("Wait for WASAPI event failed");
 }
-// S05在Open之后才申请时钟服务；先在局部完成GetService/GetFrequency，全部成功再存入本对象。
-// 这样失败不会留下“已经有接口但没有有效频率”的半初始化状态，也不改变S04打开设备的步骤。
+
+/**
+ * 功能：取得设备音频时钟，并记录本段起点。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void WasapiOutput::EnableClock() {
     if (!client_) throw std::logic_error("Open WASAPI output before enabling its clock");
     if (clock_) return;
@@ -110,8 +152,12 @@ void WasapiOutput::EnableClock() {
     clock_ = std::move(clock);
     clockFrequency_ = frequency;
 }
-// 音频线程把设备流位置转为秒，S05再加上共同媒体原点/跳转锚点，得到视频应跟随的媒体时钟。
-// S_FALSE表示取样精度不足，只再读一次；若仍不可靠就明确失败，不能无限重试或伪装成精确时钟。
+
+/**
+ * 功能：读取相对本段起点的设备音频时钟秒数。
+ * 参数：无。
+ * 返回：本段设备时钟秒数。
+ */
 double WasapiOutput::ClockSeconds() {
     if (!clock_ || !clockFrequency_) throw std::logic_error("Enable WASAPI clock before reading it");
     UINT64 position = 0;
@@ -121,8 +167,12 @@ double WasapiOutput::ClockSeconds() {
     if (code != S_OK) throw std::runtime_error("WASAPI clock position remained imprecise after retry");
     return static_cast<double>(position) / static_cast<double>(clockFrequency_);
 }
-// S05以这一步建立seek屏障：先停止本线程的写入和消费，再Reset清缓冲与设备流位置。
-// 普通暂停只需Pause并保留数据；只有跳转等明确丢弃旧内容的操作才应调用这里。
+
+/**
+ * 功能：在设备已停止时清空旧音频缓冲。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void WasapiOutput::ResetStopped() {
     if (!client_) throw std::logic_error("Open WASAPI output before resetting it");
     Pause();

@@ -1,6 +1,4 @@
-// AudioPlayer是S04播放功能的项目会话管理器，窗口和--play入口都通过它控制同一条播放链路。
-// Start安排Run打开WASAPI，再启动Produce调用DecodeAudioFile准备PCM；Run按设备速度取走，有限队列防止无限提前堆积。
-// Start/TryJoin/Shutdown/Active由同一GUI或CLI控制线程调用；其余控制与快照接口通过锁/atomic允许和后台并发。
+// 用途：管理音频解码队列、播放线程和设备输出。
 #pragma once
 #include "../media/audio/AudioDecode.h"
 #include <condition_variable>
@@ -20,42 +18,122 @@ struct PlaybackSnapshot {
     uint64_t starvationCount = 0; // 已启动且无设备数据、无队列数据时的连续饥饿区间数。
     std::string message;
 };
-// 控制界面用它判断是否已完成、已停止或失败；Stopping只是正在收尾，仍不能当作结束。
+
+/**
+ * 功能：判断播放状态是否属于成功、停止或失败等终态。
+ * 参数：state — 待检查的播放状态或探测控制信息。
+ * 返回：该状态属于终态时为true。
+ */
 bool PlaybackFinished(PlaybackState state);
-// GUI/CLI用它取得状态对应的中文UTF-8文字，返回静态字符串，调用方无需释放。
+
+/**
+ * 功能：将播放状态转换为固定的状态文字。
+ * 参数：state — 待检查的播放状态或探测控制信息。
+ * 返回：固定UTF-8状态文字的借用指针，不可释放。
+ */
 const char* PlaybackStateText(PlaybackState state);
 class AudioPlayer {
 public:
     static constexpr size_t QueueCapacity = 8;
-    // GUI或CLI先创建空闲会话，直到Start才启动后台并打开设备。
+
+    /**
+     * 功能：初始化AudioPlayer，建立空闲状态。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     AudioPlayer() = default;
-    // 对象离开作用域前先Shutdown，确保借用它的线程已退出，不能留下后台访问失效对象。
+
+    /**
+     * 功能：停止播放并回收工作线程。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~AudioPlayer();
-    // 线程、锁和队列只归一个会话管理，不能复制成两份所有权。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     AudioPlayer(const AudioPlayer&) = delete;
-    // 赋值也不能复制这组线程和共享状态。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     AudioPlayer& operator=(const AudioPlayer&) = delete;
-    // 窗口选文件或CLI解析完参数后调用Start，复位会话并创建执行Run的消费线程。
-    // 上一次即使已播完，也必须先TryJoin回收，不能让两次播放同时使用同一组状态。
+
+    /**
+     * 功能：初始化新播放请求，并启动后台播放线程。
+     * 参数：file — 本地输入文件路径（Windows宽字符串）。
+     * 返回：无返回值。
+     */
     void Start(const std::wstring& file);
-    // 暂停/继续按钮只在这里发布意图并通知后台，真正的WASAPI暂停/启动由消费线程处理。
+
+    /**
+     * 功能：发布暂停或继续请求，由播放线程操作设备。
+     * 参数：paused — true表示暂停，false表示继续。
+     * 返回：无返回值。
+     */
     void SetPaused(bool paused);
-    // 停止按钮或关窗请求通过这里置停止标志、唤醒等待者；实际资源回收完成后才进入Stopped。
+
+    /**
+     * 功能：发出合作停止请求，实际退出由工作线程完成。
+     * 参数：无。
+     * 返回：无返回值。
+     * 注意：只提出请求，不保证线程已退出；销毁前还须真实join。
+     */
     void Stop();
-    // 音量控件或CLI发布0—1增益，0静音、1原音量；只影响新交给设备的样本，不改系统总音量。
+
+    /**
+     * 功能：设置后续提交样本的音量，不修改系统总音量。
+     * 参数：volume — 音量增益，0为静音、1为原音量。
+     * 返回：无返回值。
+     */
     void SetVolume(float volume);
-    // GUI定时器和CLI读取一份加锁复制的状态，避免直接访问仍在变化的内部队列与计数。
+
+    /**
+     * 功能：在锁保护下复制一份一致的会话状态。
+     * 参数：无。
+     * 返回：PlaybackSnapshot状态副本，不借用可变的内部状态。
+     */
     PlaybackSnapshot Snapshot() const;
-    // GUI/CLI轮询线程是否真实退出；未退出立刻返回，已退出才join回收，不让窗口长时间等待。
+
+    /**
+     * 功能：零等待检查工作线程，确认退出后再回收。
+     * 参数：无。
+     * 返回：线程已退出并回收时为true；否则为false。
+     */
     bool TryJoin();
-    // 供控制线程判断是否还有待回收的播放线程；true可能只是已退出但尚未join，并不保证仍在运行。
+
+    /**
+     * 功能：检查会话是否仍持有尚未回收的工作线程。
+     * 参数：无。
+     * 返回：仍有需要回收的线程时为true；不代表线程一定还在执行。
+     */
     bool Active() const { return worker_.joinable(); }
-    // 入口退出或析构时先Stop再真实join兜底，不能detach或在超时后假装线程已经结束。
+
+    /**
+     * 功能：请求停止并等待线程真正退出，完成退出兜底。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void Shutdown();
 private:
-    // Start创建的消费线程从Run进入，打开WASAPI、启动生产线程，按设备空位写样本并统一收尾。
+
+    /**
+     * 功能：消费有限队列，驱动设备输出并更新播放状态。
+     * 参数：file — 本地输入文件路径（Windows宽字符串）。
+     * 返回：无返回值。
+     */
     void Run(std::wstring file);
-    // Run创建的生产线程从Produce进入，调用DecodeAudioFile准备声音；队列满或暂停时等待，不能无限提前解码。
+
+    /**
+     * 功能：解码音频并写入有界队列，供输出线程消费。
+     * 参数：file — 本地输入文件路径（Windows宽字符串）。
+     * 返回：无返回值。
+     */
     void Produce(const std::wstring& file);
     mutable std::mutex mutex_;
     std::condition_variable changed_;

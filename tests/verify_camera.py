@@ -22,6 +22,16 @@ report = {'passed': False, 'hardware_requested': args.with_camera, 'cases': [], 
 
 
 def run(exe, arguments, expected=0, timeout=90):
+    """运行测试命令，检查退出码，并记录或返回输出。
+
+    参数：
+        exe：要运行的程序路径。
+        arguments：传给测试程序的参数列表。
+        expected：预期退出码。
+        timeout：子进程超时秒数。
+    返回：
+        检查通过后的标准输出文字；部分脚本还合并标准错误。
+    """
     started = time.perf_counter()
     process = subprocess.run([str(exe), *map(str, arguments)], capture_output=True,
                              encoding='utf-8', errors='replace', timeout=timeout)
@@ -33,12 +43,28 @@ def run(exe, arguments, expected=0, timeout=90):
 
 
 def inspect(path):
+    """重新解码导出文件，取得帧数和时间等检查结果。
+
+    参数：
+        path：要读取或生成的文件路径，具体用途见功能说明。
+    返回：
+        独立解码检查得到的字典。
+    """
     value = json.loads(run(args.lifecycle, ['--inspect-export', path]))
     report['outputs'].append({'file': str(path), 'inspection': value})
     return value
 
 
 def simulate(source, output, *options):
+    """用已知文件模拟采集录制，并独立检查成片。
+
+    参数：
+        source：已知输入素材路径。
+        output：新的输出文件路径。
+        options：附加命令行选项。
+    返回：
+        采集结果字典和成片检查字典组成的二元组。
+    """
     text = run(args.exe, ['--camera-simulate', source, output, '--fps', 25, *options])
     result = json.loads(re.search(r'CAMERA_RESULT (\{[^\n]+\})', text)[1])
     assert result['simulated'] and result['saved'] and result['preview_frames'] > 0

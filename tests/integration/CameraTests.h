@@ -1,10 +1,22 @@
-// S06在没有摄像头时仍可验证预览像素、停止语义和后台会话寿命；不替代真实设备测试。
+// 用途：验证采集会话的像素、停止、文件收尾和线程回收。
 #pragma once
 #include <string>
 namespace miniclip {
-// 输入是已知64×48/4秒测试夹具；输出路径必须不存在，失败抛异常使测试进程非零退出。
+
+/**
+ * 功能：检查预览像素、停止、失败以及会话重启和回收。
+ * 参数：source — 已知测试素材的输入路径。
+ * 参数：output — 新输出文件的路径；不得覆盖已有文件。
+ * 返回：无返回值。
+ */
 void TestCameraSession(const std::wstring& source, const std::wstring& output);
-// 必须由测试脚本放在独立控制台中运行，防止测试信号影响用户进程。
-// 在真实编码过程中触发Ctrl+C/Break，再走同一原子请求与排空发布链路。
+
+/**
+ * 功能：在独立控制台中触发中断，并核对录制已正确收尾。
+ * 参数：source — 已知测试素材的输入路径。
+ * 参数：output — 新输出文件的路径；不得覆盖已有文件。
+ * 参数：controlBreak — true发送Ctrl+Break，false发送Ctrl+C。
+ * 返回：无返回值。
+ */
 void TestConsoleRecordingStop(const std::wstring& source, const std::wstring& output, bool controlBreak);
 }

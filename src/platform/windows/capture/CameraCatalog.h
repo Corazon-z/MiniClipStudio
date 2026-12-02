@@ -1,5 +1,4 @@
-﻿// S06用这个模块查询摄像头及驱动实际公布的采集模式；它不录制、不创建窗口。
-// 设备和模式查询使用DirectShow/COM，实际采集使用FFmpeg；返回值复制为普通C++数据。
+﻿// 用途：通过DirectShow查询摄像头及真实采集模式。
 #pragma once
 #include <cstdint>
 #include <string>
@@ -12,8 +11,18 @@ struct CameraMode {
     std::string codec, pixelFormat, description;
     bool supported = false;
 };
-// 只列出视频输入，name保留与FFmpeg dshow一致的唯一设备名，description供人阅读。
+
+/**
+ * 功能：枚举摄像头，复制唯一标识及显示名称。
+ * 参数：无。
+ * 返回：自有摄像头列表，含唯一标识及显示名称。
+ */
 std::vector<CameraDevice> ListCameraDevices();
-// 打开所选摄像头的输出引脚能力；每次调用在当前线程建立并归还COM对象。
+
+/**
+ * 功能：查询指定摄像头的尺寸、格式和帧间隔范围。
+ * 参数：deviceName — 摄像头唯一设备标识。
+ * 返回：真实模式列表，含尺寸、格式及是否受支持。
+ */
 std::vector<CameraMode> ListCameraModes(const std::string& deviceName);
 }

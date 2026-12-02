@@ -1,6 +1,4 @@
-﻿// 这个文件用FFmpeg制作已知画面和声音，验证S03的选轨、裁剪、转码和取消。
-// 测试先生成NUT输入，再调用产品的ExportMp4；InspectTranscode独立解码成品，核对帧数、亮度和结束时间。
-// 这些函数编入LifecycleTests，不进入产品程序；它们用来核对结果，不替代产品转码代码。
+﻿// 用途：生成已知素材，重解转码结果并检查取消行为。
 #include "TranscodeTests.h"
 #include "../../src/export/Transcode.h"
 #include "../../src/media/ffmpeg/FfmpegSupport.h"
@@ -11,8 +9,12 @@ using namespace miniclip;
 namespace {
 struct FixtureOutput {
     AVFormatContext* value = nullptr;
-    // 生成S03测试素材的函数离开作用域时，在这里关闭文件并释放输出上下文。
-    // 即使写包或检查过程抛异常，已经取得的资源也会收回。
+
+    /**
+     * 功能：关闭测试文件并释放输出上下文。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~FixtureOutput() {
         if (value) {
             if (value->pb) avio_closep(&value->pb);
@@ -21,8 +23,14 @@ struct FixtureOutput {
     }
 };
 }
-// 这个函数为S03准备内容已知的NUT输入：普通素材是2秒、25fps、64×48，基准素材为10秒、640×360。
-// 先创建视频与两条音轨，再把亮度变化的图和440→880Hz/1760Hz声音写成包；每次写包前换算时间基。
+
+/**
+ * 功能：生成已知亮度与音频频率的转码测试素材。
+ * 参数：path — 新测试素材的输出路径，不应已存在。
+ * 参数：audioOffset — 是否为测试音轨增加已知时间偏移。
+ * 参数：benchmark — 是否生成更大的性能实验素材。
+ * 返回：无返回值。
+ */
 void MakeTranscodeFixture(const std::wstring& path, bool audioOffset, bool benchmark) {
     const int width = benchmark ? 640 : 64, height = benchmark ? 360 : 48;
     const int frames = benchmark ? 250 : 50;
@@ -88,8 +96,11 @@ void MakeTranscodeFixture(const std::wstring& path, bool audioOffset, bool bench
     Check(avio_closep(&output.value->pb), "Close export fixture");
 }
 
-// S03测试在导出完成后调用它，重新读文件并检查每轨DTS递增、内容末尾和完整解码帧数。
-// 视频包交给解码器，下面的receive计算亮度；EOF后继续排空。它按本项目输出契约检查成品。
+/**
+ * 功能：重新读取导出文件，打印帧数、内容及时间的JSON检查结果。
+ * 参数：path — 本地输入文件路径（Windows宽字符串）。
+ * 返回：无返回值。
+ */
 void InspectTranscode(const std::wstring& path) {
     InputResources input;
     Check(avformat_open_input(&input.format, Utf8(path).c_str(), nullptr, nullptr), "Open inspection input");
@@ -110,7 +121,13 @@ void InspectTranscode(const std::wstring& path) {
     Frame frame = NewFrame(); Packet packet = NewPacket();
     // InspectTranscode用它取尽当前可用的YUV420P画面，沿linesize遍历有效Y像素并计算平均亮度。
     // 第一帧和最后一帧的亮度连同实际帧数会写进检查报告，让测试能够核对画面内容。
-    auto receive = [&] {
+    auto receive =
+    /**
+     * 功能：取尽当前可用的解码帧，交给后续处理。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：无返回值。
+     */
+    [&] {
         for (;;) {
             int ret = avcodec_receive_frame(input.decoder, frame.get());
             if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return;
@@ -147,8 +164,13 @@ void InspectTranscode(const std::wstring& path) {
     std::printf("{\"video_frames\":%lld,\"first_y\":%.3f,\"last_y\":%.3f,\"video_end\":%.6f,\"audio_end\":%.6f}\n",
         static_cast<long long>(frames), firstY, lastY, videoEnd, audioEnd);
 }
-// 先把cancel设为true调用ExportMp4，再清除标志并通过进度回调在已有画面后重新取消。
-// 每次都检查异常类型和目标未发布状态；停止请求交给导出器处理，测试不自行释放其媒体资源。
+
+/**
+ * 功能：检查预取消及处理中取消，不应发布半成品。
+ * 参数：input — 本地输入文件路径（Windows宽字符串）。
+ * 参数：output — 新输出文件的路径；不得覆盖已有文件。
+ * 返回：无返回值。
+ */
 void TestTranscodeCancellation(const std::wstring& input, const std::wstring& output) {
     TranscodeOptions options; options.inputFile = input; options.outputFile = output;
     std::atomic<bool> cancel{true};
@@ -158,7 +180,13 @@ void TestTranscodeCancellation(const std::wstring& input, const std::wstring& ou
     cancel.store(false); rejected = false;
     try {
         // 这个同步回调看到首个输出画面后只设置cancel，让ExportMp4按自己的清理顺序退出。
-        ExportMp4(options, &cancel, [&](const TranscodeProgress& value) { if (value.videoFrames > 0) cancel.store(true); });
+        ExportMp4(options, &cancel,
+        /**
+         * 功能：执行本次后台任务，并更新结果或错误状态。
+         * 参数：value — 本次转码进度快照。
+         * 返回：无返回值。
+         */
+        [&](const TranscodeProgress& value) { if (value.videoFrames > 0) cancel.store(true); });
     } catch (const TranscodeCancelled&) { rejected = true; }
     if (!rejected || std::filesystem::exists(output)) throw std::runtime_error("Export in-flight cancel failed");
     std::puts("PASS: export pre-cancel and cancellation after frames were produced");

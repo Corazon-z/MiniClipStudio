@@ -1,8 +1,16 @@
-// S05的视频生产线程调用这里，把选中视频轨解成拥有独立BGRA数据和源PTS的画面。
-// 它保留可变帧率，seek后选覆盖目标时刻的画面；不编码、不操作窗口或播放设备。
+// 用途：按目标时间解码视频，并转换成自有BGRA预览画面。
 #pragma once
 #include "../../playback/PreviewTypes.h"
 namespace miniclip {
+/**
+ * 功能：从目标附近关键帧开始解码，交付目标之后的预览画面。
+ * 参数：source — 自有预览源信息，包含所选轨道和共同时间原点。
+ * 参数：targetUs — 相对媒体起点的目标位置，微秒。
+ * 参数：control — 借用停止标志和代次号的读取控制信息，不能比会话活得更久。
+ * 参数：consume — 同步接收自有PCM块或画面的回调；抛异常可终止处理。
+ * 返回：解码末尾位置等结果；停止或旧代取消时抛PreviewInterrupted。
+ * 注意：同步在调用线程执行耗时工作；GUI应交给后台会话调用。
+ */
 PreviewDecodeResult DecodePreviewVideo(const PreviewSource& source, int64_t targetUs,
     PreviewReadControl control, const std::function<void(PreviewPicture)>& consume);
 }

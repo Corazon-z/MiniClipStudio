@@ -1,6 +1,4 @@
-// S05的音频和视频各自在自己的线程打开文件，复用这里的本地输入、解码器、seek和中断处理。
-// VideoPlayer先用ReadPreviewSource取得所选轨道与共同时间原点，再让两个解码线程分别创建PreviewInput。
-// FFmpeg上下文不跨线程共享；停止或新一代seek到来时抛PreviewInterrupted，由会话统一回收旧工作。
+// 用途：管理单线程预览输入、解码器、关键帧定位和输入中断。
 #define NOMINMAX
 #include "PreviewInput.h"
 #include <filesystem>
@@ -11,7 +9,12 @@ namespace {
 constexpr auto IoTimeout = std::chrono::seconds(10);
 constexpr AVRational Microseconds{1, AV_TIME_BASE};
 
-// 将轨道的时间格数换成微秒；无效时间单位或溢出不能继续参与共同时间轴计算。
+/**
+ * 功能：按轨道时间基将时间戳换算为微秒。
+ * 参数：value — 以输入时间单位表示的整数位置。
+ * 参数：timeBase — 时间基，表示时间戳每一格对应多少秒。
+ * 返回：换算或相加后的时间值；范围非法时抛异常。
+ */
 int64_t ToMicroseconds(int64_t value, AVRational timeBase) {
     if (timeBase.num <= 0 || timeBase.den <= 0)
         throw std::runtime_error("Invalid preview stream time base");
@@ -20,7 +23,12 @@ int64_t ToMicroseconds(int64_t value, AVRational timeBase) {
     return result;
 }
 
-// 源时间可能不是从0开始，先检查相加/相减是否越界，避免坏元数据触发有符号整数溢出。
+/**
+ * 功能：对两个时间值做加法，并检查有符号溢出。
+ * 参数：left — 左操作数，和right使用相同时间单位。
+ * 参数：right — 右操作数，和left使用相同时间单位。
+ * 返回：换算或相加后的时间值；范围非法时抛异常。
+ */
 int64_t AddTime(int64_t left, int64_t right) {
     if ((right > 0 && left > (std::numeric_limits<int64_t>::max)() - right) ||
         (right < 0 && left < (std::numeric_limits<int64_t>::min)() - right))
@@ -29,13 +37,22 @@ int64_t AddTime(int64_t left, int64_t right) {
 }
 }
 
-// 所有同步解码步骤都先询问会话是否仍需要本代结果；新seek只取消旧代，不应被报告成媒体故障。
+/**
+ * 功能：检查停止或跳转代次，失效时抛PreviewInterrupted。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void PreviewReadControl::Check() const {
     if (Interrupted()) throw PreviewInterrupted();
 }
 
-// 先限定本地文件并探测轨道；指定轨道时再按实际codec_id准备解码器，不根据扩展名猜编码。
-// 每次输入IO都有独立10秒协作式期限；构造失败时成员InputResources仍会释放已取得的资源。
+/**
+ * 功能：打开本地预览输入，并按需创建选中轨道的解码器。
+ * 参数：file — 本地输入文件路径（Windows宽字符串）。
+ * 参数：control — 借用停止标志和代次号的读取控制信息，不能比会话活得更久。
+ * 参数：streamIndex — 源轨道编号；-1表示仅探测，不创建该轨解码器。
+ * 返回：无（构造函数）。
+ */
 PreviewInput::PreviewInput(const std::wstring& file, PreviewReadControl control, int streamIndex)
     : control_(control), deadline_(std::chrono::steady_clock::now() + IoTimeout), streamIndex_(streamIndex) {
     control_.Check();
@@ -76,25 +93,43 @@ PreviewInput::PreviewInput(const std::wstring& file, PreviewReadControl control,
     CheckResult(avcodec_open2(resources_.decoder, codec, nullptr), "Open preview decoder");
 }
 
-// 供当前线程借用选中的流；只探测模式没有选中轨道，不能误当第0轨使用。
+/**
+ * 功能：取得输入中选中的轨道，供当前线程借用。
+ * 参数：无。
+ * 返回：借用的源轨道指针，不能由调用方释放。
+ */
 const AVStream* PreviewInput::Stream() const {
     if (streamIndex_ < 0) throw std::logic_error("Preview input has no selected stream");
     return resources_.format->streams[streamIndex_];
 }
 
-// FFmpeg在IO内部反复查询这个回调，期限和上下文只由本线程改动，跨线程请求则用atomic读取。
+/**
+ * 功能：供FFmpeg查询停止、取消或超时请求；不直接释放资源。
+ * 参数：opaque — 登记回调时附带的借用上下文指针；回调不能释放它。
+ * 返回：非0表示应中断输入，0表示继续。
+ */
 int PreviewInput::Interrupt(void* opaque) {
     const auto* self = static_cast<const PreviewInput*>(opaque);
     return self->control_.Interrupted() || std::chrono::steady_clock::now() >= self->deadline_;
 }
 
-// 先识别旧代取消，随后才解释真正的FFmpeg错误；普通解码检查不受上一次输入IO期限影响。
+/**
+ * 功能：先检查停止或跳转，再检查FFmpeg操作结果。
+ * 参数：code — 待检查的API返回码。
+ * 参数：stage — 失败时附带的操作名称。
+ * 返回：无返回值。
+ */
 void PreviewInput::CheckResult(int code, const char* stage) const {
     control_.Check();
     Check(code, stage);
 }
 
-// 输入操作结束后额外检查期限，连“返回成功但已超时”也不忽略；这仍依靠底层配合，不能强制中止任意系统调用。
+/**
+ * 功能：检查输入操作的停止请求、超时及FFmpeg错误。
+ * 参数：code — 待检查的API返回码。
+ * 参数：stage — 失败时附带的操作名称。
+ * 返回：无返回值。
+ */
 void PreviewInput::CheckIoResult(int code, const char* stage) const {
     control_.Check();
     if (std::chrono::steady_clock::now() >= deadline_)
@@ -102,8 +137,11 @@ void PreviewInput::CheckIoResult(int code, const char* stage) const {
     Check(code, stage);
 }
 
-// GUI给出的目标是微秒；向下换成轨道时间格数后，回到不晚于目标的关键帧，再清掉解码器旧参考状态。
-// seek只负责回到可解码位置，调用方仍必须解出关键帧之后的画面或样本，丢弃目标之前的内容。
+/**
+ * 功能：向前定位到目标附近关键帧，并清空解码缓存。
+ * 参数：absoluteUs — 相对源时间坐标的目标位置，微秒。
+ * 返回：无返回值。
+ */
 void PreviewInput::Seek(int64_t absoluteUs) {
     control_.Check();
     const AVStream* stream = Stream();
@@ -116,7 +154,11 @@ void PreviewInput::Seek(int64_t absoluteUs) {
     control_.Check();
 }
 
-// 每次读包重新给10秒期限；EOF和暂时无包保留为状态值，其他读取失败立即带阶段信息抛出。
+/**
+ * 功能：从输入读取一个编码包。
+ * 参数：packet — 输出参数：由调用方拥有的AVPacket，接收读到的数据包。
+ * 返回：0表示读到包；EOF/EAGAIN原样返回；其他错误抛异常。
+ */
 int PreviewInput::Read(AVPacket* packet) {
     control_.Check();
     if (!packet) throw std::invalid_argument("Preview read requires a packet");
@@ -130,8 +172,12 @@ int PreviewInput::Read(AVPacket* packet) {
     return result;
 }
 
-// 打开预览前先复制首条非封面视频和可选首音轨；两轨保留同一个原点，不能各减自己的首PTS。
-// 时长优先使用所有选中轨道的最晚结束；某轨未提供时，退回容器时长，再未知就留空。
+/**
+ * 功能：探测预览文件，复制所选轨道、时长和共同时间原点。
+ * 参数：file — 本地输入文件路径（Windows宽字符串）。
+ * 参数：control — 借用停止标志和代次号的读取控制信息，不能比会话活得更久。
+ * 返回：不借用输入上下文的轨道与时间信息副本。
+ */
 PreviewSource ReadPreviewSource(const std::wstring& file, PreviewReadControl control) {
     PreviewInput input(file, control);
     const AVFormatContext* format = input.Format();

@@ -1,10 +1,13 @@
-﻿// 这个文件实现S00麦克风枚举。RecordingController替窗口在后台调用它，
-// CLI的--devices/--record等入口也使用同一份实现；这里只查设备，不打开录音会话。
+﻿// 用途：查询音频输入设备，返回自有设备清单。
 #include "DeviceCatalog.h"
 #include "../media/ffmpeg/FfmpegSupport.h"
 namespace miniclip {
-// 先找到FFmpeg的dshow输入后端，再用avdevice_list_input_sources获取设备清单。
-// 通过media_types辨认音频输入、复制所需文字后释放原清单；成功和异常路径都要归还它。
+
+/**
+ * 功能：查询DirectShow音频设备，并复制名称和描述。
+ * 参数：无。
+ * 返回：自有设备列表；字符串不依赖FFmpeg清单的寿命。
+ */
 std::vector<AudioDevice> ListAudioDevices() {
     // 注册设备模块后查找dshow；找到后才能向该后端询问有哪些输入源。
     avdevice_register_all();

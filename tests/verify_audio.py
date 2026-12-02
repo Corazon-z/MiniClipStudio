@@ -1,7 +1,4 @@
-"""Exercise the C API recording/conversion executable without invoking ffmpeg CLI.
-Run: python tests/verify_audio.py build/verified-debug/AudioCapture.exe
-Artifacts stay under ignored workspace/.
-"""
+"""验证FFmpeg C API录音和WAV转换；结果保存在Git忽略的workspace。"""
 import array
 import hashlib
 import json
@@ -20,6 +17,14 @@ work.mkdir(parents=True)
 results = []
 
 def run(args, expected=0):
+    """运行测试命令，检查退出码，并记录或返回输出。
+
+    参数：
+        args：传给测试程序的参数列表。
+        expected：预期退出码。
+    返回：
+        检查通过后的标准输出文字；部分脚本还合并标准错误。
+    """
     result = subprocess.run([str(exe), *map(str, args)], capture_output=True, timeout=30)
     text = (result.stdout + result.stderr).decode('utf-8', errors='replace')
     if result.returncode != expected:
@@ -27,7 +32,16 @@ def run(args, expected=0):
     return text
 
 def check_wav(path, samples=None, stereo=False):
-    # Parse RIFF chunks, including WAVE_FORMAT_EXTENSIBLE; do not assume a 44-byte header.
+    # 逐个读取RIFF块，兼容扩展格式；不能假定文件头固定44字节。
+    """读取RIFF块，检查WAV格式、样本数量及测试声音。
+
+    参数：
+        path：要读取或生成的文件路径，具体用途见功能说明。
+        samples：待核对或分析的音频样本；check_wav中表示可选的预期音频帧数。
+        stereo：是否核对或生成左右不同的测试音。
+    返回：
+        实际PCM音频帧数；检查失败抛异常。
+    """
     data = path.read_bytes()
     assert data[:4] == b'RIFF' and data[8:12] == b'WAVE'
     assert struct.unpack_from('<I', data, 4)[0] + 8 == len(data)
@@ -49,10 +63,10 @@ def check_wav(path, samples=None, stereo=False):
     assert len(pcm) % align == 0
     values = array.array('h', pcm)
     assert any(values), 'Unexpected silent output'
-    # All fixtures are mono, so left and right should match after upmix.
+    # 这些输入是单声道，扩成双声道后左右应一致。
     if stereo:
         assert values[::2] != values[1::2]
-        # Count positive zero crossings to detect missing, duplicated or swapped planes.
+        # 用正向过零次数检查样本是否遗漏、重复或声道读错。
         for channel, frequency in ((0, 440), (1, 880)):
             plane = values[channel::2]
             crossings = sum(a <= 0 < b for a, b in zip(plane, plane[1:]))
@@ -62,7 +76,7 @@ def check_wav(path, samples=None, stereo=False):
     results.append({'file': path.name, 'samples': count, 'seconds': count / 48000})
     return count
 
-# 44100 Hz float planar frames exercise the actual resampler + PCM encoder + muxer.
+# 用44.1kHz分平面float样本验证重采样、PCM编码和封装。
 planar = work / '浮点平面样本.wav'
 run(['--synthetic', planar])
 check_wav(planar, 48000)
@@ -70,7 +84,7 @@ stereo = work / 'stereo-planar.wav'
 run(['--synthetic-stereo', stereo])
 check_wav(stereo, 48000, stereo=True)
 
-# End-to-end demux/decode/resample, 16-bit and 24-bit packed input.
+# 用16位、24位交错输入检查拆包、解码和重采样。
 for width in (2, 3):
     source = work / f'mono{width * 8}.wav'
     raw = b''.join(int(math.sin(2 * math.pi * 440 * i / 44100) * (2 ** (width * 8 - 3))).to_bytes(width, 'little', signed=True)
@@ -82,7 +96,7 @@ for width in (2, 3):
     run(['--convert', source, output])
     check_wav(output, 48000)
 
-# Existing file protection and cleanup after publication failure.
+# 检查已有文件保护，以及发布失败后的草稿清理。
 before = hashlib.sha256(planar.read_bytes()).digest()
 run(['--synthetic', planar], expected=1)
 assert hashlib.sha256(planar.read_bytes()).digest() == before

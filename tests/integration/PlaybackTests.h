@@ -1,10 +1,18 @@
-﻿// 这个测试模块验证S04的声音转换、暂停继续、停止和设备回收。
-// DecodePlaybackFixture把解码样本交给数值测试，TestPlaybackDevice让真实WASAPI设备静音消费数据。
+﻿// 用途：验证音频解码、播放控制和真实设备回收。
 #pragma once
 #include <string>
-// 调用S04的DecodeAudioFile，将实际得到的float48k双声道样本写到测试文件供Python检查。
-// 同时检查每块不超过1024帧，以及预先取消时不会先访问输入路径。
+
+/**
+ * 功能：把测试音轨解码为原始PCM文件，供数值检查。
+ * 参数：input — 本地输入文件路径（Windows宽字符串）。
+ * 参数：output — 新输出文件的路径；不得覆盖已有文件。
+ * 返回：无返回值。
+ */
 void DecodePlaybackFixture(const std::wstring& input, const std::wstring& output);
-// 使用真实默认WASAPI设备静音播放，检查S04暂停继续、尾部消费、满队列停止、重启和错误收尾。
-// 输入应至少2秒，留出验证暂停和恢复的时间；这个检查不代替音质试听。
+
+/**
+ * 功能：用真实默认输出设备静音测试播放、暂停及重启。
+ * 参数：input — 本地输入文件路径（Windows宽字符串）。
+ * 返回：无返回值。
+ */
 void TestPlaybackDevice(const std::wstring& input);

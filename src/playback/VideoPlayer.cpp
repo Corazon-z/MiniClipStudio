@@ -1,6 +1,4 @@
-// S05在这里把带时间戳的画面、声音和Windows设备时钟接成一次播放。
-// 两个生产线程分别读同一文件的选中轨道，Run只消费有限队列；这样视频队列满不会挡住音轨读包。
-// 跳转先换generation使旧结果失效，Run再停止/清设备缓冲并重锚时钟，准备好新数据后才确认定位完成。
+// 用途：按共同时间协调音视频预览、暂停、跳转和停止。
 #define NOMINMAX
 #include "VideoPlayer.h"
 #include "../media/ffmpeg/PreviewInput.h"
@@ -13,22 +11,48 @@
 
 namespace miniclip {
 namespace {
-// 所有外部秒数先校验再转成微秒，避免NaN、溢出或负数进入seek和时间戳计算。
+
+/**
+ * 功能：检查秒数范围，并换算为整数微秒。
+ * 参数：seconds — 时间位置或时长，秒。
+ * 返回：校验后的整数微秒位置。
+ */
 int64_t Microseconds(double seconds) {
     if (!std::isfinite(seconds) || seconds < 0 || seconds > 86400)
         throw std::invalid_argument("Preview time must be finite and within 0..86400 seconds");
     return static_cast<int64_t>(std::llround(seconds * 1000000));
 }
-// PCM按整音频帧交付；向上取整可保证seek目标以前的样本不进入新设备缓冲。
+
+/**
+ * 功能：把微秒位置向上取整为48kHz音频帧位置。
+ * 参数：us — 时间位置，微秒。
+ * 返回：向上取整的48kHz音频帧位置。
+ */
 int64_t SamplesAt(int64_t us) { return av_rescale_rnd(us, PreviewRate, 1000000, AV_ROUND_UP); }
-// 已提交样本的位置换成统一媒体时间，不使用系统日历当播放时钟。
+
+/**
+ * 功能：把48kHz音频帧位置换算为微秒。
+ * 参数：samples — 48kHz音频帧数。
+ * 返回：对应的微秒位置。
+ */
 int64_t TimeAt(int64_t samples) { return av_rescale_q(samples, AVRational{1, PreviewRate}, AVRational{1, 1000000}); }
 }
 
-// 控制对象必须活到所有借用它的线程退出；异常离开同样请求停止并真实join。
+/**
+ * 功能：停止预览并回收全部工作线程。
+ * 参数：无。
+ * 返回：无（析构函数）。
+ */
 VideoPlayer::~VideoPlayer() { Shutdown(); }
 
-// 窗口和CLI先建立新请求，再启动Run；generation跨多次Start仍递增，旧窗口通知不能碰巧匹配新播放。
+/**
+ * 功能：初始化新播放请求，并启动后台播放线程。
+ * 参数：file — 本地输入文件路径（Windows宽字符串）。
+ * 参数：frameReady — 可选的新画面通知；调用方只应发送轻量通知，勿阻塞生产线程。
+ * 参数：seconds — 时间位置或时长，秒。
+ * 参数：paused — true表示暂停，false表示继续。
+ * 返回：无返回值。
+ */
 void VideoPlayer::Start(const std::wstring& file, std::function<void()> frameReady, double seconds, bool paused) {
     const int64_t target = Microseconds(seconds);
     if (worker_.joinable()) throw std::logic_error("Join previous video playback before restarting");
@@ -46,13 +70,21 @@ void VideoPlayer::Start(const std::wstring& file, std::function<void()> frameRea
     catch (...) { std::lock_guard lock(mutex_); snapshot_.state = PlaybackState::Failed; throw; }
 }
 
-// 暂停按钮只发布意图；设备Stop与单调时钟冻结由拥有它们的Run执行。
+/**
+ * 功能：发布暂停或继续请求，由播放线程操作设备。
+ * 参数：paused — true表示暂停，false表示继续。
+ * 返回：无返回值。
+ */
 void VideoPlayer::SetPaused(bool paused) {
     { std::lock_guard lock(mutex_); paused_ = paused; }
     changed_.notify_all();
 }
 
-// 当前播放立即换代并清显示/队列。已自然结束且回收后，重新打开同一文件定位，仍保留暂停意图。
+/**
+ * 功能：请求跳转并更新代次，使旧队列和画面失效。
+ * 参数：seconds — 时间位置或时长，秒。
+ * 返回：新请求的代次编号；跳转由后台继续完成。
+ */
 uint64_t VideoPlayer::Seek(double seconds) {
     int64_t target = Microseconds(seconds);
     if (!worker_.joinable()) {
@@ -82,7 +114,12 @@ uint64_t VideoPlayer::Seek(double seconds) {
     return gen;
 }
 
-// 结束整次会话时唤醒入队/暂停/EOF等待；请求不等于线程已退出，界面仍须TryJoin。
+/**
+ * 功能：发出合作停止请求，实际退出由工作线程完成。
+ * 参数：无。
+ * 返回：无返回值。
+ * 注意：只提出请求，不保证线程已退出；销毁前还须真实join。
+ */
 void VideoPlayer::Stop() {
     {
         std::lock_guard lock(mutex_);
@@ -91,19 +128,42 @@ void VideoPlayer::Stop() {
     }
     changed_.notify_all();
 }
-// 增益仅影响本次会话随后提交的PCM，不修改系统音量或源文件。
+
+/**
+ * 功能：设置后续提交样本的音量，不修改系统总音量。
+ * 参数：volume — 音量增益，0为静音、1为原音量。
+ * 返回：无返回值。
+ */
 void VideoPlayer::SetVolume(float volume) {
     if (!std::isfinite(volume) || volume < 0 || volume > 1) throw std::invalid_argument("Video volume must be 0..1");
     volume_.store(volume);
 }
-// 控制线程拿到自有副本，不能直接并发读取工作队列或设备接口。
+
+/**
+ * 功能：在锁保护下复制一份一致的会话状态。
+ * 参数：无。
+ * 返回：VideoPlaybackSnapshot状态副本，不借用可变的内部状态。
+ */
 VideoPlaybackSnapshot VideoPlayer::Snapshot() const { std::lock_guard lock(mutex_); return snapshot_; }
-// GUI确认合并通知后取当前代次的画面，智能指针让像素在这次绘制期间保持有效。
+
+/**
+ * 功能：取得最新画面的共享所有权，不借用临时像素地址。
+ * 参数：无。
+ * 返回：当前可用画面的共享智能指针；无可用画面或代次不符时为空。
+ * 注意：像素由共享智能指针保活，调用方不要另行释放裸地址。
+ */
 std::shared_ptr<const PreviewPicture> VideoPlayer::TakePicture() {
     std::lock_guard lock(mutex_); noticePending_.store(false);
     return picture_ && picture_->generation == generation_.load() ? picture_ : nullptr;
 }
-// 绘制成功后记录“真的执行了WM_PAINT”的观测；过期代次或重复绘制不冒充新画面。
+
+/**
+ * 功能：记录当前代画面实际完成绘制的次数和迟到量。
+ * 参数：gen — 画面所属的播放请求代次。
+ * 参数：ptsUs — 画面显示时间，微秒。
+ * 参数：durationUs — 画面持续时间，微秒。
+ * 返回：无返回值。
+ */
 void VideoPlayer::ReportPainted(uint64_t gen, int64_t ptsUs, int64_t durationUs) {
     std::lock_guard lock(mutex_);
     if (gen != generation_.load() || !picture_ || picture_->ptsUs != ptsUs) return;
@@ -111,7 +171,12 @@ void VideoPlayer::ReportPainted(uint64_t gen, int64_t ptsUs, int64_t durationUs)
     if (!picture_->finalFrame) snapshot_.maxPaintLatenessUs = std::max(snapshot_.maxPaintLatenessUs,
         std::max<int64_t>(0, snapshot_.positionUs - ptsUs - durationUs));
 }
-// Windows零等待观察真实线程退出，再join；普通轮询不占住GUI等完整视频。
+
+/**
+ * 功能：零等待检查工作线程，确认退出后再回收。
+ * 参数：无。
+ * 返回：线程已退出并回收时为true；否则为false。
+ */
 bool VideoPlayer::TryJoin() {
     if (!worker_.joinable()) return false;
     const DWORD state = WaitForSingleObject(worker_.native_handle(), 0);
@@ -119,19 +184,40 @@ bool VideoPlayer::TryJoin() {
     if (state != WAIT_OBJECT_0) throw std::runtime_error("Cannot inspect video playback thread");
     worker_.join(); return true;
 }
-// 入口异常/析构兜底仍真实等待，不用detach或超时假装资源已经安全释放。
+
+/**
+ * 功能：请求停止并等待线程真正退出，完成退出兜底。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void VideoPlayer::Shutdown() { Stop(); if (worker_.joinable()) worker_.join(); }
 
-// 视频线程每代独立打开并seek，旧调用的FFmpeg/sws资源在作用域结束时归还。
+/**
+ * 功能：独立解码视频，按代次交付到有界画面队列。
+ * 参数：source — 自有预览源信息，包含所选轨道和共同时间原点。
+ * 返回：无返回值。
+ */
 void VideoPlayer::ProduceVideo(PreviewSource source) {
     while (!stop_.load()) {
         uint64_t gen; int64_t target;
         { std::lock_guard lock(mutex_); gen = generation_.load(); target = targetUs_; }
         try {
-            const auto result = DecodePreviewVideo(source, target, {stop_, generation_, gen}, [&](PreviewPicture value) {
+            const auto result = DecodePreviewVideo(source, target, {stop_, generation_, gen},
+            /**
+             * 功能：检查队列是否可写，或停止/换代是否需要打破等待。
+             * 参数：value — 本次交付的自有BGRA画面。
+             * 返回：无返回值。
+             */
+            [&](PreviewPicture value) {
                 auto picture = std::make_shared<const PreviewPicture>(std::move(value));
                 std::unique_lock lock(mutex_);
-                changed_.wait(lock, [&] { return stop_.load() || generation_.load() != gen || video_.size() < VideoCapacity; });
+                changed_.wait(lock,
+                /**
+                 * 功能：检查队列是否可写，或停止/换代是否需要打破等待。
+                 * 参数：无；外部状态由捕获列表提供。
+                 * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+                 */
+                [&] { return stop_.load() || generation_.load() != gen || video_.size() < VideoCapacity; });
                 if (stop_.load() || generation_.load() != gen) throw PreviewInterrupted();
                 videoEndUs_ = std::max(videoEndUs_, picture->ptsUs + picture->durationUs);
                 video_.push_back(std::move(picture)); ++snapshot_.decodedVideoFrames;
@@ -147,19 +233,42 @@ void VideoPlayer::ProduceVideo(PreviewSource source) {
         } catch (...) { std::lock_guard lock(mutex_); if (gen == generation_.load() && !stop_.load()) failure_ = "Unknown video decoder failure"; }
         changed_.notify_all();
         std::unique_lock lock(mutex_);
-        changed_.wait(lock, [&] { return stop_.load() || generation_.load() != gen || !failure_.empty(); });
+        changed_.wait(lock,
+        /**
+         * 功能：检查停止、跳转换代或失败是否需要打破等待。
+         * 参数：无；外部状态由捕获列表提供。
+         * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+         */
+        [&] { return stop_.load() || generation_.load() != gen || !failure_.empty(); });
         if (!failure_.empty()) return;
     }
 }
-// 声音线程与视频分别读文件，保留源样本位置；暂停也只提前准备有限8块，seek能够打破所有等待。
+
+/**
+ * 功能：独立解码音轨，按代次交付到有界PCM队列。
+ * 参数：source — 自有预览源信息，包含所选轨道和共同时间原点。
+ * 返回：无返回值。
+ */
 void VideoPlayer::ProduceAudio(PreviewSource source) {
     while (!stop_.load()) {
         uint64_t gen; int64_t target;
         { std::lock_guard lock(mutex_); gen = generation_.load(); target = targetUs_; }
         try {
-            const auto result = DecodePreviewAudio(source, target, {stop_, generation_, gen}, [&](PreviewAudioBlock block) {
+            const auto result = DecodePreviewAudio(source, target, {stop_, generation_, gen},
+            /**
+             * 功能：检查队列是否可写，或停止/换代是否需要打破等待。
+             * 参数：block — 带样本位置及代次的自有PCM块。
+             * 返回：无返回值。
+             */
+            [&](PreviewAudioBlock block) {
                 std::unique_lock lock(mutex_);
-                changed_.wait(lock, [&] { return stop_.load() || generation_.load() != gen || audio_.size() < AudioCapacity; });
+                changed_.wait(lock,
+                /**
+                 * 功能：检查队列是否可写，或停止/换代是否需要打破等待。
+                 * 参数：无；外部状态由捕获列表提供。
+                 * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+                 */
+                [&] { return stop_.load() || generation_.load() != gen || audio_.size() < AudioCapacity; });
                 if (stop_.load() || generation_.load() != gen) throw PreviewInterrupted();
                 audioEndUs_ = std::max(audioEndUs_, TimeAt(block.startSample + block.frames));
                 audio_.push_back(std::move(block));
@@ -175,12 +284,23 @@ void VideoPlayer::ProduceAudio(PreviewSource source) {
         } catch (...) { std::lock_guard lock(mutex_); if (gen == generation_.load() && !stop_.load()) failure_ = "Unknown audio decoder failure"; }
         changed_.notify_all();
         std::unique_lock lock(mutex_);
-        changed_.wait(lock, [&] { return stop_.load() || generation_.load() != gen || !failure_.empty(); });
+        changed_.wait(lock,
+        /**
+         * 功能：检查停止、跳转换代或失败是否需要打破等待。
+         * 参数：无；外部状态由捕获列表提供。
+         * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+         */
+        [&] { return stop_.load() || generation_.load() != gen || !failure_.empty(); });
         if (!failure_.empty()) return;
     }
 }
 
-// 只发布当前代次最新画面，并最多挂一份GUI通知；像素放邮箱，消息不携带裸指针。
+/**
+ * 功能：发布当前代画面，合并通知并记录时钟观测。
+ * 参数：picture — 共享拥有像素的画面；发布后由智能指针管理寿命。
+ * 参数：clockUs — 当前播放时钟位置，微秒。
+ * 返回：无返回值。
+ */
 void VideoPlayer::Publish(std::shared_ptr<const PreviewPicture> picture, int64_t clockUs) {
     bool notify = false;
     {
@@ -194,8 +314,11 @@ void VideoPlayer::Publish(std::shared_ptr<const PreviewPicture> picture, int64_t
     if (notify && frameReady_) frameReady_();
 }
 
-// Run拥有唯一WASAPI会话。带声音时用IAudioClock调画面，无声音时才用可暂停的steady_clock。
-// 每代先清设备再准备数据；自然结束等两轨、队列和设备呈现时钟，任何失败都唤醒并join两生产者。
+/**
+ * 功能：消费有限队列，驱动设备输出并更新播放状态。
+ * 参数：file — 本地输入文件路径（Windows宽字符串）。
+ * 返回：无返回值。
+ */
 void VideoPlayer::Run(std::wstring file) {
     std::thread videoProducer, audioProducer;
     PlaybackState finalState = PlaybackState::Completed;
@@ -277,7 +400,13 @@ void VideoPlayer::Run(std::wstring file) {
             if (due) Publish(std::move(due), clockUs);
             if (paused) {
                 std::unique_lock lock(mutex_);
-                changed_.wait(lock, [&] { return stop_.load() || generation_.load() != gen || !paused_ || !failure_.empty(); });
+                changed_.wait(lock,
+                /**
+                 * 功能：检查停止、跳转换代或失败是否需要打破等待。
+                 * 参数：无；外部状态由捕获列表提供。
+                 * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+                 */
+                [&] { return stop_.load() || generation_.load() != gen || !paused_ || !failure_.empty(); });
                 lastProgress = std::chrono::steady_clock::now();
                 continue;
             }

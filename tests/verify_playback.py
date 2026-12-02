@@ -23,6 +23,14 @@ report = {'device_requested': args.with_device, 'cases': [], 'passed': False}
 
 
 def run(command, expected=0):
+    """运行测试命令，检查退出码，并记录或返回输出。
+
+    参数：
+        command：包含程序路径的完整命令列表。
+        expected：预期退出码。
+    返回：
+        检查通过后的标准输出文字；部分脚本还合并标准错误。
+    """
     started = time.perf_counter()
     result = subprocess.run([str(x) for x in command], capture_output=True, encoding='utf-8', errors='replace', timeout=45)
     case = {'command': [str(x) for x in command], 'exit': result.returncode,
@@ -33,6 +41,18 @@ def run(command, expected=0):
 
 
 def make_wav(path, rate, channels, bits, tag=1, duration=1.0):
+    """按指定采样率、声道和位深生成测试WAV。
+
+    参数：
+        path：要读取或生成的文件路径，具体用途见功能说明。
+        rate：采样率，Hz。
+        channels：声道数。
+        bits：每样本位数。
+        tag：WAV格式编号，1为整数PCM，3为float。
+        duration：声音时长，秒。
+    返回：
+        无返回值；检查失败抛异常。
+    """
     count = round(rate * duration)
     samples = bytearray()
     for i in range(count):
@@ -55,6 +75,15 @@ def make_wav(path, rate, channels, bits, tag=1, duration=1.0):
 
 def frequency_strength(samples, channel, frequency):
     # 取中间整0.5秒，排除重采样启动/收尾；左右不同已知频率可发现漏平面/串声道。
+    """计算指定声道在目标频率上的相关强度。
+
+    参数：
+        samples：待核对或分析的音频样本；check_wav中表示可选的预期音频帧数。
+        channel：要分析的声道下标，从0开始。
+        frequency：要分析的目标频率，Hz。
+    返回：
+        归一化后的目标频率强度。
+    """
     values = samples[4800 * 2 + channel:28800 * 2:2]
     real = sum(x * math.cos(2 * math.pi * frequency * i / 48000) for i, x in enumerate(values))
     imag = sum(x * math.sin(2 * math.pi * frequency * i / 48000) for i, x in enumerate(values))

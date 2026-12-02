@@ -1,6 +1,4 @@
-// 这里把S04的解码与设备输出连接成可控制的播放会话。窗口或CLI调用Start后，Run打开WASAPI，
-// 再启动Produce用FFmpeg准备PCM；中间最多8块的队列让生产速度服从设备的消费速度。
-// 解码完成不等于播放完成，Run还需等设备缓冲播完；暂停、停止和错误也都在这里协调两个线程收尾。
+// 用途：管理音频解码队列、播放线程和设备输出。
 #define NOMINMAX
 #include "AudioPlayer.h"
 #include "../platform/windows/output/WasapiOutput.h"
@@ -9,11 +7,21 @@
 #include <cmath>
 
 namespace miniclip {
-// GUI/CLI用这个判断是否进入完成、停止或失败终态；Stopping仍在收尾，不能提前回收共享资源。
+
+/**
+ * 功能：判断播放状态是否属于成功、停止或失败等终态。
+ * 参数：state — 待检查的播放状态或探测控制信息。
+ * 返回：该状态属于终态时为true。
+ */
 bool PlaybackFinished(PlaybackState state) {
     return state == PlaybackState::Completed || state == PlaybackState::Stopped || state == PlaybackState::Failed;
 }
-// 把播放状态转换为GUI和CLI使用的中文文字，返回静态字符串，不分配或转移字符串所有权。
+
+/**
+ * 功能：将播放状态转换为固定的状态文字。
+ * 参数：state — 待检查的播放状态或探测控制信息。
+ * 返回：固定UTF-8状态文字的借用指针，不可释放。
+ */
 const char* PlaybackStateText(PlaybackState state) {
     switch (state) {
     case PlaybackState::Idle: return "空闲";
@@ -27,10 +35,19 @@ const char* PlaybackStateText(PlaybackState state) {
     }
     return "未知";
 }
-// 会话对象销毁前先Shutdown，确保消费线程及其拥有的生产线程都不再借用本对象。
+
+/**
+ * 功能：停止播放并回收工作线程。
+ * 参数：无。
+ * 返回：无（析构函数）。
+ */
 AudioPlayer::~AudioPlayer() { Shutdown(); }
-// 窗口和CLI开始播放时先拒绝未回收的旧线程，在锁内清队列/复位状态，再用std::thread启动Run。
-// 文件路径被复制进新线程，不借用选文件对话框即将失效的局部数组；创建线程失败则记录Failed并向上抛出。
+
+/**
+ * 功能：初始化新播放请求，并启动后台播放线程。
+ * 参数：file — 本地输入文件路径（Windows宽字符串）。
+ * 返回：无返回值。
+ */
 void AudioPlayer::Start(const std::wstring& file) {
     if (worker_.joinable()) throw std::logic_error("Join previous playback before restarting");
     {
@@ -41,8 +58,12 @@ void AudioPlayer::Start(const std::wstring& file) {
     try { worker_ = std::thread(&AudioPlayer::Run, this, file); }
     catch (...) { std::lock_guard lock(mutex_); snapshot_.state = PlaybackState::Failed; throw; }
 }
-// 暂停按钮或CLI的P键在锁内修改暂停意图，再notify_all让生产/消费线程重新检查条件。
-// 控制线程不直接操作声卡；Run观察意图后才调用WasapiOutput::Pause或Start。
+
+/**
+ * 功能：发布暂停或继续请求，由播放线程操作设备。
+ * 参数：paused — true表示暂停，false表示继续。
+ * 返回：无返回值。
+ */
 void AudioPlayer::SetPaused(bool paused) {
     {
         std::lock_guard lock(mutex_);
@@ -51,8 +72,13 @@ void AudioPlayer::SetPaused(bool paused) {
     }
     changed_.notify_all();
 }
-// 停止按钮、关窗和CLI取消共用这条路径：在同一mutex内置停止标志和Stopping，再唤醒等待者。
-// 满队列时生产者可能等空位，暂停时消费者也可能休眠，两端都得被叫醒后才有机会真正退出并join。
+
+/**
+ * 功能：发出合作停止请求，实际退出由工作线程完成。
+ * 参数：无。
+ * 返回：无返回值。
+ * 注意：只提出请求，不保证线程已退出；销毁前还须真实join。
+ */
 void AudioPlayer::Stop() {
     {
         std::lock_guard lock(mutex_);
@@ -63,15 +89,29 @@ void AudioPlayer::Stop() {
     // 无论生产者等“队列有空位”还是消费者等“继续”，停止都必须把它们唤醒。
     changed_.notify_all();
 }
-// 音量控件/CLI交来的增益先排除NaN、无穷大和越界值，再原子更新，供Run下次写样本时读取。
+
+/**
+ * 功能：设置后续提交样本的音量，不修改系统总音量。
+ * 参数：volume — 音量增益，0为静音、1为原音量。
+ * 返回：无返回值。
+ */
 void AudioPlayer::SetVolume(float volume) {
     if (!std::isfinite(volume) || volume < 0 || volume > 1) throw std::invalid_argument("Playback volume must be 0..1");
     volume_.store(volume);
 }
-// GUI定时器或CLI取状态时持锁复制，防止同时读到更新前后的字段而得到互相矛盾的数字。
+
+/**
+ * 功能：在锁保护下复制一份一致的会话状态。
+ * 参数：无。
+ * 返回：PlaybackSnapshot状态副本，不借用可变的内部状态。
+ */
 PlaybackSnapshot AudioPlayer::Snapshot() const { std::lock_guard lock(mutex_); return snapshot_; }
-// GUI/CLI轮询时先用WaitForSingleObject做零等待检查，真实退出后才join；没退出就立即返回。
-// joinable只表示std::thread仍有待回收的管理关系，不能单凭它判断线程是否已经运行完。
+
+/**
+ * 功能：零等待检查工作线程，确认退出后再回收。
+ * 参数：无。
+ * 返回：线程已退出并回收时为true；否则为false。
+ */
 bool AudioPlayer::TryJoin() {
     if (!worker_.joinable()) return false;
     const DWORD result = WaitForSingleObject(worker_.native_handle(), 0);
@@ -80,17 +120,38 @@ bool AudioPlayer::TryJoin() {
     worker_.join();
     return true;
 }
-// 入口退出和析构以Stop加真实join兜底，等待仍须回收的线程；不能detach后把资源留给仍在执行的后台。
+
+/**
+ * 功能：请求停止并等待线程真正退出，完成退出兜底。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void AudioPlayer::Shutdown() { Stop(); if (worker_.joinable()) worker_.join(); }
-// Run启动Produce后，它在生产线程同步调用DecodeAudioFile；解码回调等待队列有空位，再交出独立PCM块。
-// 正常结束、用户停止或解码失败都要记录producerDone并通知Run，失败原因另存，不能把所有异常都当作取消。
+
+/**
+ * 功能：解码音频并写入有界队列，供输出线程消费。
+ * 参数：file — 本地输入文件路径（Windows宽字符串）。
+ * 返回：无返回值。
+ */
 void AudioPlayer::Produce(const std::wstring& file) {
     try {
         // DecodeAudioFile每交一块就进入这个回调；等未暂停且有空位后入队，更新帧数/峰值，再通知消费者。
-        DecodeAudioFile(file, stop_, [&](PcmBlock block) {
+        DecodeAudioFile(file, stop_,
+        /**
+         * 功能：检查队列是否可写，或停止/换代是否需要打破等待。
+         * 参数：block — 本次交付的自有PCM音频块。
+         * 返回：无返回值。
+         */
+        [&](PcmBlock block) {
             std::unique_lock lock(mutex_);
             // 停止也必须能打破等待，否则消费者已停，生产者却可能永远等不到新的空位。
-            changed_.wait(lock, [&] { return stop_.load() || (!paused_ && queue_.size() < QueueCapacity); });
+            changed_.wait(lock,
+            /**
+             * 功能：检查队列是否可写，或停止/换代是否需要打破等待。
+             * 参数：无；外部状态由捕获列表提供。
+             * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+             */
+            [&] { return stop_.load() || (!paused_ && queue_.size() < QueueCapacity); });
             if (stop_.load()) throw PlaybackCancelled();
             snapshot_.decodedFrames += block.frames;
             queue_.push_back(std::move(block));
@@ -108,9 +169,12 @@ void AudioPlayer::Produce(const std::wstring& file) {
     { std::lock_guard lock(mutex_); producerDone_ = true; }
     changed_.notify_all();
 }
-// Start把Run安排到消费线程；这里先打开WasapiOutput，再创建Produce，让解码与设备消费通过有限队列衔接。
-// 每轮读padding计算空位，取块后Write并Start/Wait；自然结束必须等设备也空，停止或失败则丢弃待播内容。
-// WASAPI只在本线程使用，生产线程也由这里真实join，最后才发布可由控制线程观察的终态。
+
+/**
+ * 功能：消费有限队列，驱动设备输出并更新播放状态。
+ * 参数：file — 本地输入文件路径（Windows宽字符串）。
+ * 返回：无返回值。
+ */
 void AudioPlayer::Run(std::wstring file) {
     std::thread producer;
     PlaybackState finalState = PlaybackState::Completed;
@@ -147,7 +211,13 @@ void AudioPlayer::Run(std::wstring file) {
                     snapshot_.playedFrames = snapshot_.submittedFrames - pausedPadding;
                     snapshot_.state = PlaybackState::Paused;
                     // 暂停保留当前块和设备缓冲；继续、停止或生产错误都能唤醒，不能只等“继续”。
-                    changed_.wait(lock, [&] { return stop_.load() || !paused_ || !producerError_.empty(); });
+                    changed_.wait(lock,
+                    /**
+                     * 功能：检查队列、暂停或停止状态，判断是否可以继续。
+                     * 参数：无；外部状态由捕获列表提供。
+                     * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+                     */
+                    [&] { return stop_.load() || !paused_ || !producerError_.empty(); });
                     lastAdvance = std::chrono::steady_clock::now();
                     continue;
                 }
@@ -164,7 +234,13 @@ void AudioPlayer::Run(std::wstring file) {
                 starving = empty;
                 if (!deviceStarted && offset == current.frames && padding == 0) {
                     // 首块尚未到就释放mutex等待数据、完成或控制请求，别在空队列上持续空转。
-                    changed_.wait_for(lock, std::chrono::milliseconds(10), [&] {
+                    changed_.wait_for(lock, std::chrono::milliseconds(10),
+                    /**
+                     * 功能：检查队列、暂停或停止状态，判断是否可以继续。
+                     * 参数：无；外部状态由捕获列表提供。
+                     * 返回：true表示满足本次继续或结束等待的条件，false表示继续等待。
+                     */
+                    [&] {
                         return stop_.load() || paused_ || producerDone_ || !queue_.empty();
                     });
                     continue;

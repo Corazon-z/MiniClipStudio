@@ -1,9 +1,26 @@
-// S05测试通过真实解码结果、硬件时钟和代次检查验证播放，不把解码计数当同步或可见窗口验收。
+// 用途：验证音视频预览的解码、同步、跳转和停止。
 #pragma once
 #include <string>
-// 写出解码PTS/灰度和PCM数据，供Python按已知素材独立核对；输出前缀必须是新路径。
+
+/**
+ * 功能：分别解码预览音视频，输出可独立核对的数据。
+ * 参数：input — 本地输入文件路径（Windows宽字符串）。
+ * 参数：targetSeconds — 相对媒体起点的目标位置，秒。
+ * 参数：outputPrefix — 输出路径或输出前缀；成品文件不得覆盖已有文件。
+ * 返回：无返回值。
+ */
 void InspectPreviewDecoders(const std::wstring& input, double targetSeconds, const std::wstring& outputPrefix);
-// 真实默认设备静音检查暂停seek、快速替换、自然结束/EOF后seek、队列和失败回收。
+
+/**
+ * 功能：验证播放、暂停、跳转及停止后的线程回收。
+ * 参数：input — 本地输入文件路径（Windows宽字符串）。
+ * 返回：无返回值。
+ */
 void TestVideoPlayback(const std::wstring& input);
-// 完整播放并记录音频时钟和邮箱画面区间差；这些观测不冒充物理屏幕/听觉端到端延迟。
+
+/**
+ * 功能：播放已知素材并打印队列、时钟和绘制统计。
+ * 参数：input — 本地输入文件路径（Windows宽字符串）。
+ * 返回：无返回值。
+ */
 void MeasureVideoPlayback(const std::wstring& input);

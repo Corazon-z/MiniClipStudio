@@ -1,4 +1,4 @@
-"""S01 probe acceptance without microphone or ffmpeg command line."""
+"""验证媒体探测，不打开麦克风。"""
 from pathlib import Path
 import hashlib
 import json
@@ -13,6 +13,15 @@ work = Path(__file__).resolve().parents[1] / 'workspace' / f'probe-check-{time.t
 work.mkdir(parents=True)
 checks = []
 def run(program, args, code=0):
+    """运行测试命令，检查退出码，并记录或返回输出。
+
+    参数：
+        program：要运行的程序路径。
+        args：传给测试程序的参数列表。
+        code：预期退出码。
+    返回：
+        检查通过后的标准输出文字；部分脚本还合并标准错误。
+    """
     result = subprocess.run([str(program), *map(str, args)], capture_output=True, timeout=30)
     report = (result.stdout + result.stderr).decode('utf-8', errors='replace')
     assert result.returncode == code, (args, result.returncode, report)

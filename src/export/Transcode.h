@@ -1,7 +1,4 @@
-// 这里定义S03单素材转码的任务单、进度和结果：把已有视频按尺寸、帧率、片段要求重新生成H.264/AAC的MP4。
-// CLI的--export由RunTranscodeCommand解析参数，再调用ExportMp4；它负责读文件、选择轨道并创建TranscodeTrack，
-// 每条轨道通过FFmpeg解码、过滤和编码，最终交Mp4Output封装保存。这里的“转码”不是简单复制文件字节。
-// ExportMp4在调用线程内运行；将来接入窗口应交给后台，进度回调也不能直接操作GUI。
+// 用途：组织文件转码：读包、处理轨道、更新进度并发布MP4。
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -33,11 +30,23 @@ struct TranscodeMetrics {
 };
 class TranscodeCancelled : public std::runtime_error {
 public:
-    // ExportMp4及其轨道在用户停止时抛出这个异常，让调用方区分主动取消与编码、写盘故障。
+
+    /**
+     * 功能：创建转码取消的专用异常。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     TranscodeCancelled() : std::runtime_error("Export cancelled / 已取消导出，未发布输出") {}
 };
-// S03的公开入口由--export调用，处理首条非封面视频轨和可选首音轨；写完MP4文件尾、关闭并发布后才返回指标。
-// cancel和onProgress只在调用期间借用，回调也在本线程执行；失败或停止会抛异常，不交付半成品或覆盖旧文件。
+
+/**
+ * 功能：解码所选音视频轨道，处理后重新编码并发布MP4。
+ * 参数：options — 转码配置，包括路径、裁剪区间、尺寸和编码参数。
+ * 参数：cancel — 借用的取消标志；为true时取消；空指针表示不监听。
+ * 参数：onProgress — 可选的同步进度回调，在导出线程执行。
+ * 返回：导出统计，包括帧数、音频帧数、字节数及耗时。
+ * 注意：同步在调用线程执行耗时工作；GUI应交给后台会话调用。
+ */
 TranscodeMetrics ExportMp4(const TranscodeOptions& options, const std::atomic<bool>* cancel = nullptr,
     const std::function<void(const TranscodeProgress&)>& onProgress = {});
 }

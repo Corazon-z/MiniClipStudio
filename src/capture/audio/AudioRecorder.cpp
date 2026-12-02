@@ -1,21 +1,29 @@
-﻿// 这个文件实现S00录音及音频转WAV实验。RecordingController在后台调用它服务窗口，
-// --record/--convert等CLI也复用这里：先打开输入、解码声音，再交WavWriter转换并保存。
-// 每次调用独占自己的媒体资源，与S03视频转码、S04向扬声器播放是不同的处理出口。
+﻿// 用途：打开音频输入，解码后交给WavWriter转换并保存。
 #include "AudioRecorder.h"
 #include "../../media/ffmpeg/FfmpegSupport.h"
 #include "../../media/mux/WavWriter.h"
 namespace miniclip {
 namespace {
-// RunAudioCapture把它登记为输入中断回调，FFmpeg读取时可通过它查询cancel。
-// 它只读取借用的原子标志、告诉FFmpeg是否请求停止，不能强制打断任意驱动操作。
+
+/**
+ * 功能：供FFmpeg查询停止、取消或超时请求；不直接释放资源。
+ * 参数：opaque — 登记回调时附带的借用上下文指针；回调不能释放它。
+ * 返回：非0表示应中断输入，0表示继续。
+ */
 int Interrupt(void* opaque) {
     return static_cast<const std::atomic<bool>*>(opaque)->load() ? 1 : 0;
 }
 }
-// RecordingController或CLI调用这里完成一次S00录音/转WAV。先打开输入、找到音轨并初始化解码器，
-// 再反复读取包、送解码器、取声音帧，交给WavWriter::Push；结束时排空尾部并Finish保存。
-// 停止请求通常是结束读取并保存已有内容，真正写完才报告成功；异常转成CaptureResult交上层显示。
-// 这些工作在调用线程内进行，输入/解码器/帧包/writer也归它独占；GUI只能并发改cancel、读progress。
+
+/**
+ * 功能：打开音频输入，解码、重采样并保存WAV。
+ * 参数：options — 采集配置，包括来源、输出、帧率及倒计时。
+ * 参数：cancel — 共享的取消标志；为true时结束输入，由本函数完成保存收尾。
+ * 参数：progress — 输出参数：累计写入的音频帧数，以原子方式供界面读取。
+ * 返回：成功、取消或失败状态，以及实际写入音频帧数和说明。
+ * 注意：同步在调用线程执行耗时工作；GUI应交给后台会话调用。
+ * 注意：停止输入后仍尝试保存已取得的有效录音；预取消或无样本可能不生成成品。
+ */
 CaptureResult RunAudioCapture(const CaptureOptions& options,
     const std::atomic<bool>& cancel, std::atomic<int64_t>& progress) {
     CaptureResult result;
@@ -68,7 +76,13 @@ CaptureResult RunAudioCapture(const CaptureOptions& options,
         Frame frame = NewFrame();
         // send每送完一个包会调用这个lambda，把解码器当前可给的帧全部取出，交writer.Push后更新进度。
         // 一包不一定对应一帧，必须取到EAGAIN/EOF才停；帧处理完就unref，引用不会逃出本次调用。
-        auto receive = [&]() {
+        auto receive =
+        /**
+         * 功能：取尽当前可用的解码帧，交给后续处理。
+         * 参数：无；外部状态由捕获列表提供。
+         * 返回：无返回值。
+         */
+        [&]() {
             for (;;) {
                 int ret = avcodec_receive_frame(input.decoder, frame.get());
                 if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return;
@@ -81,7 +95,13 @@ CaptureResult RunAudioCapture(const CaptureOptions& options,
         };
         // 主循环和结尾排空都会通过这个lambda送包；解码器返回EAGAIN时，先receive取走结果再重送原包。
         // 送入成功后继续receive，把本轮声音交给writer；不能直接跳过原包，否则会丢失内容。
-        auto send = [&](const AVPacket* p) {
+        auto send =
+        /**
+         * 功能：送入编码包；先接收已有结果，再处理需要重送的情况。
+         * 参数：p — 借用的编码包，只在本次处理期间有效。
+         * 返回：无返回值。
+         */
+        [&](const AVPacket* p) {
             int ret = avcodec_send_packet(input.decoder, p);
             if (ret == AVERROR(EAGAIN)) { receive(); ret = avcodec_send_packet(input.decoder, p); }
             Check(ret, "Send decoder packet");
@@ -129,9 +149,13 @@ CaptureResult RunAudioCapture(const CaptureOptions& options,
     }
     return result;
 }
-// --synthetic命令和自动验证调用这里，不接麦克风也能检查S00的声音保存链路。
-// 它先Open写入器，分配44.1kHz的FLTP帧，填充100块、每块441样本后Push，最后Finish得到1秒WAV。
-// FLTP各声道分开存；双声道时左右分别为440/880Hz，用已知频率发现漏读平面、复制或交换声道。
+
+/**
+ * 功能：生成已知测试声音，并保存为WAV。
+ * 参数：outputFile — 输出路径或输出前缀；成品文件不得覆盖已有文件。
+ * 参数：stereo — true生成左右不同的测试声音，false生成默认测试音。
+ * 返回：WAV生成结果及实际写入音频帧数。
+ */
 CaptureResult WriteSyntheticAudio(const std::wstring& outputFile, bool stereo) {
     CaptureResult result;
     try {

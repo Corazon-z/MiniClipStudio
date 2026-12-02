@@ -1,5 +1,4 @@
-// 这个文件实现S03的--export命令。RunAudioCommands调用这里后，把控制台参数
-// 整理成ExportMp4的要求，并显示导出进度和性能报告；真正的解码、编码、封装都留在src中。
+// 用途：解析MP4导出命令，显示进度并处理取消。
 #include "TranscodeCommands.h"
 #include "../../src/export/Transcode.h"
 #include <Windows.h>
@@ -9,9 +8,13 @@
 
 namespace miniclip {
 namespace {
-std::atomic<bool> consoleCancel{false}; // 静态存储期，系统控制台回调不借用局部对象
-// Windows收到Ctrl+C/Break后调用这里，写下consoleCancel，供ExportMp4在处理过程中检查。
-// 这里只发协作式取消请求，不在系统回调中等待或释放仍由导出函数使用的资源。
+std::atomic<bool> consoleCancel{false};
+
+/**
+ * 功能：接收控制台中断，通知导出任务取消。
+ * 参数：event — Windows控制台事件类型。
+ * 返回：TRUE表示已接管该事件，否则FALSE。
+ */
 BOOL WINAPI CancelHandler(DWORD event) {
     if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
     consoleCancel.store(true);
@@ -19,18 +22,32 @@ BOOL WINAPI CancelHandler(DWORD event) {
 }
 class ConsoleCancellation {
 public:
-    // RunTranscodeCommand在调用ExportMp4前创建它，重置停止请求并接通本次Ctrl+C回调。
+
+    /**
+     * 功能：登记命令行转码的取消处理器。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     ConsoleCancellation() {
         consoleCancel.store(false);
         if (!SetConsoleCtrlHandler(CancelHandler, TRUE)) throw std::runtime_error("Register Ctrl+C handler failed");
     }
-    // 导出命令离开作用域时注销回调；注销失败只能记录诊断，析构不能再抛出异常。
+
+    /**
+     * 功能：撤销转码取消处理器。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~ConsoleCancellation() {
         if (!SetConsoleCtrlHandler(CancelHandler, FALSE)) std::fprintf(stderr, "Remove console handler failed\n");
     }
 };
-// RunTranscodeCommand用这里读取尺寸、帧率和线程等整数选项。
-// std::stol必须消费完整文字且数值落在int范围内，不能把“30abc”悄悄当作30。
+
+/**
+ * 功能：将参数完整解析为合法整数。
+ * 参数：value — 待完整解析的命令行文字。
+ * 返回：解析出的整数；不完整、超范围或非整数参数会抛异常。
+ */
 int Integer(const wchar_t* value) {
     size_t used = 0;
     long number = std::stol(value, &used);
@@ -38,8 +55,12 @@ int Integer(const wchar_t* value) {
         throw std::runtime_error("Invalid integer export argument");
     return static_cast<int>(number);
 }
-// --start和--duration先通过这里把文字秒数变成double，并拒绝未读完的后缀。
-// 数值是否有限、是否超出允许范围，再由ExportMp4统一验证，避免CLI与媒体接口各写一套规则。
+
+/**
+ * 功能：将参数解析为有限、非负的秒数。
+ * 参数：value — 待完整解析的命令行文字。
+ * 返回：解析出的秒数；非法数值抛异常。
+ */
 double Seconds(const wchar_t* value) {
     size_t used = 0;
     double number = std::stod(value, &used);
@@ -47,9 +68,13 @@ double Seconds(const wchar_t* value) {
     return number; // finite/范围由媒体接口统一验证
 }
 }
-// RunAudioCommands识别--export后调用这里，先将选项写进TranscodeOptions，再创建取消处理器。
-// ExportMp4在当前线程同步完成S03导出，并借用进度回调；它成功返回后才打印METRICS报告。
-// 这里不拥有FFmpeg编码资源，明确取消单独返回3，其余错误交给上层入口报告。
+
+/**
+ * 功能：解析转码选项，执行MP4导出并打印指标。
+ * 参数：argc — 启动参数个数，包含程序名。
+ * 参数：argv — 启动参数数组，Windows宽字符串。
+ * 返回：0表示导出完成，3表示取消，2表示用法不正确；失败向外抛异常。
+ */
 int RunTranscodeCommand(int argc, wchar_t** argv) {
     if (argc < 4) {
         std::puts("Usage: --export INPUT OUTPUT.mp4 [--size W H] [--fps N] [--start S] [--duration S]\n"
@@ -78,7 +103,13 @@ int RunTranscodeCommand(int argc, wchar_t** argv) {
     try {
         // ExportMp4在导出过程中同步调用这个lambda，报告累计视频帧、音频样本和媒体时间。
         // 回调只写控制台，不创建额外线程，也不接管媒体资源。
-        const auto metrics = ExportMp4(options, &consoleCancel, [](const TranscodeProgress& progress) {
+        const auto metrics = ExportMp4(options, &consoleCancel,
+        /**
+         * 功能：打印当前任务的进度或状态。
+         * 参数：progress — 本次转码进度快照。
+         * 返回：无返回值。
+         */
+        [](const TranscodeProgress& progress) {
             std::fprintf(stderr, "Export progress / 导出进度: frames=%lld, audio_samples=%lld, video_seconds=%.3f\n",
                 static_cast<long long>(progress.videoFrames), static_cast<long long>(progress.audioSamples), progress.mediaSeconds);
         });

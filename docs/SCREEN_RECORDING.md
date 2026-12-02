@@ -78,3 +78,7 @@ python tests/verify_screen.py --exe '.\AudioCapture\x64\Debug\AudioCapture.exe' 
 ## Ctrl+C与草稿（2026-11-14修复）
 
 窗口录屏时Ctrl+C/Ctrl+Break现走正常关窗：系统回调只设置原子请求，GUI停止会话，后台排空并完成MP4后退出。请等窗口自行关闭。Ctrl+Shift+F9只停止并返回窗口。关闭控制台窗口、停止VS调试、结束进程或断电可能跳过保存；.part是未完成草稿，改后缀不能补索引，本次不实现旧草稿恢复。具体证据见[本次记录](worklogs/2026-11-14-console-stop-recording.md)。
+
+## 在浏览器实时观看
+
+同一选区可在拍摄窗口打开「本机直播（无声）」，并通过本机 MediaMTX 的观看页播放。操作和验证见[本机区域直播](SCREEN_LIVE.md)。

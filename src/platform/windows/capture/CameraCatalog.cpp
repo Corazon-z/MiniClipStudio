@@ -1,4 +1,4 @@
-﻿// S06窗口和CLI在后台查询这里；先枚举设备，再读驱动模式，实际采集仍由FFmpeg dshow完成。
+﻿// 用途：通过DirectShow查询摄像头及真实采集模式。
 #define NOMINMAX
 #include "CameraCatalog.h"
 #include "../../../media/ffmpeg/FfmpegSupport.h"
@@ -14,18 +14,39 @@
 namespace miniclip {
 namespace {
 using Microsoft::WRL::ComPtr;
-// HRESULT与FFmpeg错误码不同；设备忙/权限问题保留具体操作和系统码。
+
+/**
+ * 功能：检查COM返回码，失败时附带阶段信息抛异常。
+ * 参数：code — 待检查的API返回码。
+ * 参数：stage — 失败时附带的操作名称。
+ * 返回：无返回值。
+ */
 void CheckCom(HRESULT code, const char* stage) {
     if (FAILED(code)) throw std::runtime_error(std::string(stage) + ": HRESULT=" + std::to_string(static_cast<unsigned long>(code)));
 }
 struct Apartment {
-    // 这个短查询独占调用线程的COM初始化；接口在Apartment析构前已经释放。
+
+    /**
+     * 功能：初始化当前线程的COM环境。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     Apartment() { CheckCom(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED), "Initialize camera COM"); }
+    /**
+     * 功能：撤销当前线程成功初始化的COM环境。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~Apartment() { CoUninitialize(); }
 };
 struct MediaType {
     AM_MEDIA_TYPE* value = nullptr;
-    // GetStreamCaps连同格式块一起分配，必须释放内部块、接口引用和外层结构。
+
+    /**
+     * 功能：释放DirectShow媒体类型中的格式缓冲及COM引用。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~MediaType() {
         if (!value) return;
         CoTaskMemFree(value->pbFormat);
@@ -33,7 +54,13 @@ struct MediaType {
         CoTaskMemFree(value);
     }
 };
-// 支持常见软件8位摄像头格式；未知子类型仍列出，但不能直接选择录制。
+
+/**
+ * 功能：把DirectShow媒体子类型写成项目支持的摄像头格式说明。
+ * 参数：subtype — DirectShow媒体子类型GUID。
+ * 参数：mode — 输出参数：待填充格式说明的摄像头模式。
+ * 返回：无返回值。
+ */
 void DescribeFormat(const GUID& subtype, CameraMode& mode) {
     const DWORD tag = subtype.Data1;
     if (subtype == MEDIASUBTYPE_RGB24) mode.pixelFormat = "bgr24";
@@ -48,8 +75,12 @@ void DescribeFormat(const GUID& subtype, CameraMode& mode) {
     if (!mode.pixelFormat.empty()) mode.codec = "rawvideo";
 }
 }
-// 直接枚举视频类别，避免FFmpeg联合清单被“机器没有音频输入”的错误连带清空。
-// 唯一名使用与dshow一致的moniker转义；名字和描述复制后才释放COM对象。
+
+/**
+ * 功能：枚举摄像头，复制唯一标识及显示名称。
+ * 参数：无。
+ * 返回：自有摄像头列表，含唯一标识及显示名称。
+ */
 std::vector<CameraDevice> ListCameraDevices() {
     Apartment apartment;
     ComPtr<ICreateDevEnum> devices;
@@ -82,7 +113,12 @@ std::vector<CameraDevice> ListCameraDevices() {
     CheckCom(next, "Read camera enumeration");
     return result;
 }
-// 将FFmpeg唯一名与DirectShow moniker对应；按输出引脚读取每项真实格式和帧间隔。
+
+/**
+ * 功能：查询指定摄像头的尺寸、格式和帧间隔范围。
+ * 参数：deviceName — 摄像头唯一设备标识。
+ * 返回：真实模式列表，含尺寸、格式及是否受支持。
+ */
 std::vector<CameraMode> ListCameraModes(const std::string& deviceName) {
     Apartment apartment;
     ComPtr<ICreateDevEnum> devices;

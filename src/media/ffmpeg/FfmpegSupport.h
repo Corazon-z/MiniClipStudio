@@ -1,6 +1,4 @@
-﻿// 这是项目自己写的FFmpeg辅助模块，不是FFmpeg库本身。录音以及S01—S04共用Utf8、Check、NewFrame、NewPacket，
-// 集中完成路径转换、错误检查和资源管理，避免各处重复处理“路径怎么传、错误怎么解释、用完怎么释放”。
-// 它不决定要录音、探测还是播放；具体任务仍在业务模块中完成，媒体上下文由执行任务的线程独占。
+﻿// 用途：集中管理FFmpeg错误、字符串转换及资源配套释放。
 #pragma once
 #include <atomic>
 #include <string>
@@ -31,34 +29,69 @@ extern "C" {
 
 namespace miniclip {
 
-// 探测、导出和播放在把Windows路径交给FFmpeg前调用Utf8，把UTF-16宽字符串转换成UTF-8字节串。
-// 编码不合法就抛异常，不能靠指针强转让同一串字节自动变成另一种文字编码。
+/**
+ * 功能：把Windows宽字符串转换为UTF-8。
+ * 参数：value — 待转成UTF-8的Windows宽字符串。
+ * 返回：转换后的自有字符串；转换失败按本函数错误路径处理。
+ */
 std::string Utf8(const std::wstring& value);
-// 各媒体步骤用Check检查FFmpeg返回值；失败时抛出“操作阶段+错误原因”，供GUI/CLI显示。
-// EAGAIN和EOF有时是正常的推进/结束信号，应由调用处先处理，不能一律当成错误。
+
+/// 功能：求转码的共同源时间原点；参数：format、video、audio — 借用容器和所选轨道，可缺轨；返回：微秒。
+int64_t TranscodeSourceOrigin(const AVFormatContext* format, const AVStream* video, const AVStream* audio);
+
+/**
+ * 功能：检查FFmpeg返回码，失败时附带阶段信息抛异常。
+ * 参数：code — 待检查的API返回码。
+ * 参数：stage — 失败时附带的操作名称。
+ * 返回：无返回值。
+ * 注意：只接受FFmpeg错误码，不能代替HRESULT或Win32 BOOL检查。
+ */
 void Check(int code, const char* stage);
 // FFmpeg资源必须匹配其free接口；下面两个删除器由unique_ptr自动调用。
 struct FrameDelete {
-    // Frame智能指针销毁时调用av_frame_free，归还帧对象和它持有的数据引用，不能换成delete。
+
+    /**
+     * 功能：按资源类型调用对应释放函数，供智能指针自动清理。
+     * 参数：p — 需要释放的FFmpeg资源指针，释放责任由该删除器承担。
+     * 返回：无返回值。
+     */
     void operator()(AVFrame* p) const { av_frame_free(&p); }
 };
 struct PacketDelete {
-    // Packet智能指针销毁时调用av_packet_free，归还包对象和仍由它持有的编码缓冲。
+
+    /**
+     * 功能：按资源类型调用对应释放函数，供智能指针自动清理。
+     * 参数：p — 本次借用的编码包，不转移包对象所有权。
+     * 返回：无返回值。
+     */
     void operator()(AVPacket* p) const { av_packet_free(&p); }
 };
 // 空录音用这个异常单独报告，调用者据此判断没有声音数据，不把真正的磁盘/编码故障当成取消。
 struct NoSamples : std::runtime_error {
-    // WavWriter::Finish发现没有声音样本时构造此异常，上层可据此区分“空录音”与真正的写盘失败。
+
+    /**
+     * 功能：创建无有效音频样本的专用异常。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     NoSamples() : std::runtime_error("No audio samples recorded; no WAV file was saved") {}
 };
 // Frame和Packet把释放责任交给智能指针；每轮unref清内容，离开作用域时再由删除器归还整个对象。
 using Frame = std::unique_ptr<AVFrame, FrameDelete>;
 using Packet = std::unique_ptr<AVPacket, PacketDelete>;
-// 编解码步骤调用NewFrame取得一个由智能指针管理的AVFrame；只创建帧的描述对象，样本/像素缓冲另行准备。
-// 分配失败抛bad_alloc，调用者不必再手写av_frame_free收尾。
+
+/**
+ * 功能：分配AVFrame，并交给自动释放的智能指针管理。
+ * 参数：无。
+ * 返回：独占AVFrame的智能指针；分配失败抛异常。
+ */
 Frame NewFrame();
-// 读包和编码步骤调用NewPacket取得一个可自动释放的AVPacket，随后可反复装入编码数据。
-// 每轮av_packet_unref只清空内容，最后由智能指针归还整个对象；分配失败抛bad_alloc。
+
+/**
+ * 功能：分配AVPacket，并交给自动释放的智能指针管理。
+ * 参数：无。
+ * 返回：独占AVPacket的智能指针；分配失败抛异常。
+ */
 Packet NewPacket();
 // 这个对象把当前线程的输入会话、解码器和选项放在一起保管，离开作用域时自动释放（RAII）。
 // 正常返回或抛异常都会收回资源，因此不能把内部指针复制给另一份所有者。
@@ -66,14 +99,33 @@ struct InputResources {
     AVFormatContext* format = nullptr;
     AVCodecContext* decoder = nullptr;
     AVDictionary* options = nullptr;
-    // 录音/文件处理先建空资源集合，再随打开输入、配置解码器逐步填入成员。
+
+    /**
+     * 功能：建立为空的FFmpeg输入资源集合。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     InputResources() = default;
-    // 不允许复制会话，否则两个对象会重复释放同一组FFmpeg资源。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     InputResources(const InputResources&) = delete;
-    // 赋值也不能复制这组上下文的所有权。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     InputResources& operator=(const InputResources&) = delete;
-    // 退出当前处理作用域时依次释放选项字典、解码器和输入会话，异常离开也会执行。
-    // 这里保证输入资源归还，不负责证明输出文件已经成功保存。
+
+    /**
+     * 功能：释放本对象拥有的解码器、输入上下文及选项字典。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~InputResources() {
         av_dict_free(&options);
         avcodec_free_context(&decoder);

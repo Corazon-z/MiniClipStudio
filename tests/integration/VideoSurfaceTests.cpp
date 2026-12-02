@@ -1,5 +1,4 @@
-// 这个文件把生产用DrawPreviewPicture画到真实CreateDIBSection内存位图，再读回像素。
-// 它验证GDI路径而非仿造绘制算法；可见窗口布局与人的观感仍由单独的GUI验收完成。
+// 用途：用内存画布检查绘图、像素方向和双缓冲行为。
 #include "VideoSurfaceTests.h"
 #include "../../src/platform/windows/output/VideoSurface.h"
 #include <algorithm>
@@ -9,7 +8,13 @@
 #pragma comment(lib, "Gdi32.lib")
 using namespace miniclip;
 namespace {
-// 每个像素断言都通过这里报告明确原因，由测试入口捕获异常并给出失败退出码。
+
+/**
+ * 功能：验证测试条件，不成立时抛出带说明的异常。
+ * 参数：good — 待验证的条件。
+ * 参数：reason — 条件不成立时抛出的错误说明。
+ * 返回：无返回值。
+ */
 void RequireSurface(bool good, const char* reason) {
     if (!good) throw std::runtime_error(reason);
 }
@@ -21,7 +26,13 @@ struct SurfaceCanvas {
     HGDIOBJ original = nullptr;
     uint32_t* pixels = nullptr;
     int width, height;
-    // 建立内存DC和DIB并记住原选中对象；构造中途失败也要执行Release清理已有资源。
+
+    /**
+     * 功能：创建测试用内存DC与像素画布。
+     * 参数：w — 宽度，像素。
+     * 参数：h — 高度，像素。
+     * 返回：无（构造函数）。
+     */
     SurfaceCanvas(int w, int h) : width(w), height(h) {
         try {
             dc = CreateCompatibleDC(nullptr);
@@ -39,25 +50,62 @@ struct SurfaceCanvas {
             std::fill_n(pixels, width * height, 0x00555555U);
         } catch (...) { Release(); throw; }
     }
-    // 这组GDI句柄只有一个所有者，不能复制后重复归还。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     SurfaceCanvas(const SurfaceCanvas&) = delete;
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     SurfaceCanvas& operator=(const SurfaceCanvas&) = delete;
-    // 测试作用域结束后恢复DC原对象，再释放本测试的位图和DC。
+
+    /**
+     * 功能：恢复原GDI对象，释放测试画布。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~SurfaceCanvas() { Release(); }
-    // 构造失败也走同一清理路径，避免测试报错时泄漏GDI资源。
+
+    /**
+     * 功能：恢复原GDI对象，并释放自有位图和内存DC。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void Release() {
         if (dc && original && original != HGDI_ERROR) SelectObject(dc, original);
         if (bitmap) DeleteObject(bitmap);
         if (dc) DeleteDC(dc);
         bitmap = nullptr; dc = nullptr; original = nullptr;
     }
-    // 读取已flush位图的RGB值，忽略BI_RGB未参与颜色计算的最高字节。
+
+    /**
+     * 功能：读取测试画布指定位置的像素。
+     * 参数：x — 横坐标，像素。
+     * 参数：y — 纵坐标，像素。
+     * 返回：该位置的32位BGRA像素值。
+     */
     uint32_t At(int x, int y) const { return pixels[y * width + x] & 0x00FFFFFFU; }
-    // 给生产绘制函数同一张测试画布的完整目标区域。
+
+    /**
+     * 功能：读取测试画布的矩形范围。
+     * 参数：无。
+     * 返回：覆盖测试画布的RECT。
+     */
     RECT Bounds() const { return {0, 0, width, height}; }
 };
 
-// 测试像素写入BGRA数组；A不参与BI_RGB颜色绘制，检查时只比较RGB三个字节。
+/**
+ * 功能：按给定颜色构造自有BGRA测试画面。
+ * 参数：width — 宽度，像素。
+ * 参数：height — 高度，像素。
+ * 参数：colors — 按像素排列的测试颜色值。
+ * 返回：独占BGRA像素的测试画面。
+ */
 PreviewPicture Picture(int width, int height, const std::vector<uint32_t>& colors) {
     RequireSurface(colors.size() == static_cast<size_t>(width) * height, "Invalid test color count");
     PreviewPicture picture;
@@ -65,11 +113,20 @@ PreviewPicture Picture(int width, int height, const std::vector<uint32_t>& color
     std::memcpy(picture.bgra.data(), colors.data(), picture.bgra.size());
     return picture;
 }
-// GDI可能批量执行绘制；CPU读DIB像素前先等待这些写入提交完成。
+
+/**
+ * 功能：刷新GDI批处理，保证后续像素读取可观察到绘制结果。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void FlushSurface() { RequireSurface(GdiFlush() != FALSE, "Flush surface test GDI writes failed"); }
 }
 
-// LifecycleTests或独立验证入口调用这里，按已知颜色实际绘图并检查像素、方向、比例和清屏。
+/**
+ * 功能：检查画面比例、方向、双缓冲和异常输入处理。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void TestVideoSurface() {
     constexpr uint32_t red = 0x00FF0000, green = 0x0000FF00, blue = 0x000000FF, white = 0x00FFFFFF;
     SurfaceCanvas canvas(8, 8);

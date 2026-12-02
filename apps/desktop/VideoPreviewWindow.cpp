@@ -1,8 +1,7 @@
-// 这个文件把S05的VideoPlayer接到一个独立Win32预览窗口。主窗口点击“打开视频”时非阻塞地创建它，
-// --preview则复用相同窗口过程并运行自己的消息循环。解码线程只PostMessage通知，绘制仍由GUI完成。
-// 关闭时保留窗口和定时器，先Stop、等TryJoin真实回收，再销毁承载回调目标的HWND。
+// 用途：视频预览界面，负责播放控制、画面绘制和安全关窗。
 #include "VideoPreviewWindow.h"
 #include "ConsoleStopSignal.h"
+#include "../../src/export/TimelinePreview.h"
 #include "../../src/playback/VideoPlayer.h"
 #include "../../src/platform/windows/output/VideoSurface.h"
 #include <commdlg.h>
@@ -26,8 +25,11 @@ constexpr int VolumeLabel = 2108, SeekLabel = 2109;
 HWND currentWindow = nullptr; // 仅GUI线程访问；独立CLI和产品窗口一次只创建一个预览。
 
 struct PreviewWindowData {
+    // 析构顺序与声明相反。播放器先退出并关闭输入，再释放临时文件。
+    std::shared_ptr<const TimelinePreviewFile> temporaryFile;
     VideoPlayer player;
     std::wstring file;
+    std::optional<double> initialSeconds;
     HWND owner = nullptr;
     bool ownerWasEnabled = false, standalone = false, ownedByWindow = false, initialized = false;
     bool closing = false, pauseRequested = false, allowPictures = true;
@@ -41,7 +43,11 @@ struct PreviewWindowData {
     std::wstring uiError;
 };
 
-// 状态、媒体错误和文件路径来自UTF-8模块；显示到宽字符窗口前在这里转换。
+/**
+ * 功能：把预览状态的UTF-8文字转换为Windows宽字符串。
+ * 参数：value — 待转换或排版的UTF-8文字。
+ * 返回：转换后的自有字符串；转换失败按本函数错误路径处理。
+ */
 std::wstring PreviewWide(const std::string& value) {
     if (value.empty()) return {};
     const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
@@ -52,7 +58,11 @@ std::wstring PreviewWide(const std::string& value) {
     return text;
 }
 
-// OpenVideoPreviewWindow未收到路径时先同步选文件；这里只选已有输入，不创建或导出文件。
+/**
+ * 功能：打开文件选择对话框，取得预览输入路径。
+ * 参数：owner — 所属窗口句柄；空句柄表示独立窗口。
+ * 返回：选中的输入路径；用户取消时为空字符串。
+ */
 std::wstring ChoosePreviewFile(HWND owner) {
     wchar_t path[32768]{};
     OPENFILENAMEW dialog{};
@@ -67,7 +77,15 @@ std::wstring ChoosePreviewFile(HWND owner) {
     return {};
 }
 
-// WM_CREATE统一建立子控件并检查失败，避免窗口只出现一半按钮。使用系统GUI字体，无需释放该字体。
+/**
+ * 功能：创建预览窗口控件。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：type — Windows控件类名，如BUTTON或EDIT。
+ * 参数：text — 待显示、转换或校验的文字；UTF-8与宽字符串按声明区分。
+ * 参数：style — 控件的Windows样式标志。
+ * 参数：id — 控件编号。
+ * 返回：新控件的窗口句柄；创建失败时抛异常。
+ */
 HWND MakePreviewControl(HWND window, const wchar_t* type, const wchar_t* text, DWORD style, int id) {
     HWND control = CreateWindowW(type, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 1, 1,
         window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
@@ -76,18 +94,34 @@ HWND MakePreviewControl(HWND window, const wchar_t* type, const wchar_t* text, D
     return control;
 }
 
-// 建窗和“重新播放”共用这里开始同一个文件；旧线程必须先由Poll回收，不能覆盖仍被借用的会话。
+/**
+ * 功能：根据窗口当前参数启动视频预览。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：data — 窗口拥有的会话、控件和画面状态；只在GUI线程访问。
+ * 返回：无返回值。
+ */
 void StartPreviewPlayback(HWND window, PreviewWindowData& data) {
-    data.pauseRequested = false; data.allowPictures = true; data.picture.reset(); data.uiError.clear();
+    data.pauseRequested = data.initialSeconds.has_value();
+    data.allowPictures = true; data.picture.reset(); data.uiError.clear();
     // VideoPlayer合并通知；回调只投递唤醒，不交出帧裸指针，也不在worker调用GDI。
-    data.player.Start(data.file, [window] {
+    data.player.Start(data.file,
+    /**
+     * 功能：发送新画面通知，不在生产线程直接绘图。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：无返回值。
+     */
+    [window] {
         if (!PostMessageW(window, FrameReady, 0, 0)) throw std::runtime_error("Post preview frame notification failed");
-    });
+    }, data.initialSeconds.value_or(0), data.pauseRequested);
     InvalidateRect(window, &data.viewport, FALSE);
 }
 
-// 建窗和WM_SIZE都从这里重新计算位置：画面占上方，底部留下控制、跳转与状态区。
-// 画面自身的比例和黑边由DrawPreviewPicture决定，不跟着窗口宽高直接拉伸。
+/**
+ * 功能：按窗口尺寸重新布置控件及视频显示区域。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：data — 窗口拥有的会话、控件和画面状态；只在GUI线程访问。
+ * 返回：无返回值。
+ */
 void LayoutPreview(HWND window, PreviewWindowData& data) {
     RECT client{}; GetClientRect(window, &client);
     const int width = std::max(0L, client.right - 24);
@@ -107,7 +141,13 @@ void LayoutPreview(HWND window, PreviewWindowData& data) {
     InvalidateRect(window, nullptr, FALSE);
 }
 
-// 每次请求或50ms状态轮询后统一启禁控件；自然EOF先等线程join完，才允许Seek重新启动同一文件。
+/**
+ * 功能：按播放状态更新预览按钮和文字。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：data — 窗口拥有的会话、控件和画面状态；只在GUI线程访问。
+ * 参数：status — 播放会话的状态快照。
+ * 返回：无返回值。
+ */
 void UpdatePreviewControls(HWND window, PreviewWindowData& data, const VideoPlaybackSnapshot& status) {
     const bool active = data.player.Active();
     const bool terminal = PlaybackFinished(status.state);
@@ -125,7 +165,13 @@ void UpdatePreviewControls(HWND window, PreviewWindowData& data, const VideoPlay
     if (pauseText != data.lastPauseText) { SetDlgItemTextW(window, PauseButton, pauseText.c_str()); data.lastPauseText = pauseText; }
 }
 
-// Poll复制播放状态显示；这里的绘制偏差是WM_PAINT观测，不把调度邮箱的时刻当作真正绘制。
+/**
+ * 功能：在预览窗口显示播放进度、状态或错误。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：data — 窗口拥有的会话、控件和画面状态；只在GUI线程访问。
+ * 参数：status — 播放会话的状态快照。
+ * 返回：无返回值。
+ */
 void ShowPreviewStatus(HWND window, PreviewWindowData& data, const VideoPlaybackSnapshot& status) {
     std::wstring text = PreviewWide(PlaybackStateText(status.state));
     if (status.seeking) text += L"（定位中）";
@@ -142,7 +188,12 @@ void ShowPreviewStatus(HWND window, PreviewWindowData& data, const VideoPlayback
     UpdatePreviewControls(window, data, status);
 }
 
-// WM_TIMER只做状态和真实退出观察，视频通知另走FrameReady，避免50ms定时器限制画面帧率。
+/**
+ * 功能：轮询预览状态，确认后台退出后完成关窗。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：data — 窗口拥有的会话、控件和画面状态；只在GUI线程访问。
+ * 返回：无返回值。
+ */
 void PollPreview(HWND window, PreviewWindowData& data) {
     if (data.player.Active()) data.player.TryJoin();
     const auto status = data.player.Snapshot();
@@ -151,8 +202,13 @@ void PollPreview(HWND window, PreviewWindowData& data) {
     if (data.closing && !data.player.Active()) DestroyWindow(window);
 }
 
-// 跳转按钮读取完整秒数，再交给VideoPlayer::Seek切换请求代次。
-// 请求成功后立刻清除旧图；暂停时仍保持暂停，等新代次画面到来再显示，旧通知不能把旧图放回来。
+/**
+ * 功能：请求跳转到指定秒数，并清除旧代画面。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：data — 窗口拥有的会话、控件和画面状态；只在GUI线程访问。
+ * 参数：seconds — 时间位置或时长，秒。
+ * 返回：无返回值。
+ */
 void SeekPreview(HWND window, PreviewWindowData& data, double seconds) {
     if (!std::isfinite(seconds) || seconds < 0) throw std::runtime_error("Seek seconds must be finite and non-negative");
     data.player.Seek(seconds);
@@ -161,7 +217,12 @@ void SeekPreview(HWND window, PreviewWindowData& data, double seconds) {
     ShowPreviewStatus(window, data, data.player.Snapshot());
 }
 
-// 关闭请求只发Stop并保留窗口，确保frameReady回调的HWND在工作线程真正结束之前一直有效。
+/**
+ * 功能：请求停止预览，等待线程退出后再销毁窗口。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：data — 窗口拥有的会话、控件和画面状态；只在GUI线程访问。
+ * 返回：无返回值。
+ */
 void BeginPreviewClose(HWND window, PreviewWindowData& data) {
     data.closing = true; data.allowPictures = false; data.player.Stop(); data.picture.reset();
     InvalidateRect(window, &data.viewport, FALSE);
@@ -171,13 +232,30 @@ void BeginPreviewClose(HWND window, PreviewWindowData& data) {
 // BeginPaint/EndPaint必须成对；用局部对象让异常返回也能归还本次绘制会话。
 struct PreviewPaint {
     HWND window; PAINTSTRUCT paint{}; HDC dc;
-    // WM_PAINT开始时向Windows申请本次更新区域的DC。
+
+    /**
+     * 功能：开始一次窗口绘制，保存本次绘图句柄。
+     * 参数：target — 需要开始绘制的窗口句柄。
+     * 返回：无（构造函数）。
+     */
     explicit PreviewPaint(HWND target) : window(target), dc(BeginPaint(target, &paint)) {}
-    // 即使绘制处理抛异常，也必须结束这次BeginPaint会话。
+
+    /**
+     * 功能：结束本次绘制，归还BeginPaint取得的绘图会话。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~PreviewPaint() { EndPaint(window, &paint); }
 };
 
-// 与原主窗共用GUI线程，但窗口拥有自己的VideoPlayer；异常止于本回调，不越过Windows边界。
+/**
+ * 功能：分发预览窗口消息，处理播放控制、绘图及退出。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：message — Windows消息或待显示的说明。
+ * 参数：wParam — Windows消息附带的整数或句柄参数。
+ * 参数：lParam — Windows消息附带的位置、指针等参数，按消息类型解释。
+ * 返回：Windows消息处理结果，未接管的消息交默认窗口过程。
+ */
 LRESULT CALLBACK PreviewWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     auto* data = reinterpret_cast<PreviewWindowData*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     try {
@@ -298,11 +376,10 @@ LRESULT CALLBACK PreviewWindowProc(HWND window, UINT message, WPARAM wParam, LPA
         return message == WM_CREATE ? -1 : 0;
     }
 }
-}
 
-// 主窗按钮直接调用这里创建预览，不运行嵌套消息循环；CLI也先用它建立同一类窗口。
-// CreateWindow成功后才把数据所有权交给窗口，失败时局部unique_ptr会回收已构造的VideoPlayer。
-HWND OpenVideoPreviewWindow(HWND owner, const std::wstring& file) {
+/// 功能：创建源文件或作品预览窗口；参数：owner、file、initialSeconds、temporaryFile — 窗口、路径、起点、可选所有者；返回：窗口句柄。
+HWND OpenPreview(HWND owner, const std::wstring& file, std::optional<double> initialSeconds,
+                 std::shared_ptr<const TimelinePreviewFile> temporaryFile) {
     if (IsVideoPreviewWindowOpen()) { SetForegroundWindow(currentWindow); return currentWindow; }
     const std::wstring selected = file.empty() ? ChoosePreviewFile(owner) : file;
     if (selected.empty()) return nullptr;
@@ -311,9 +388,12 @@ HWND OpenVideoPreviewWindow(HWND owner, const std::wstring& file) {
     type.hCursor = LoadCursorW(nullptr, IDC_ARROW); type.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
     if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) throw std::runtime_error("Register preview window class failed");
     auto data = std::make_unique<PreviewWindowData>();
+    data->temporaryFile = std::move(temporaryFile);
+    data->initialSeconds = initialSeconds;
     data->file = selected; data->owner = owner; data->standalone = owner == nullptr;
     data->ownerWasEnabled = owner && IsWindowEnabled(owner);
-    HWND window = CreateWindowExW(0, PreviewClass, L"MiniClipStudio — S05 视频预览", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+    const auto* title = data->temporaryFile ? L"MiniClipStudio — 作品连续预览" : L"MiniClipStudio — S05 视频预览";
+    HWND window = CreateWindowExW(0, PreviewClass, title, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 900, 720, owner, nullptr, type.hInstance, data.get());
     if (!window) throw std::runtime_error("Create preview window failed");
     data->ownedByWindow = true; data.release();
@@ -322,21 +402,49 @@ HWND OpenVideoPreviewWindow(HWND owner, const std::wstring& file) {
     ShowWindow(window, SW_SHOW); SetForegroundWindow(window);
     return window;
 }
+}
 
-// 原主窗用它决定互斥控件和延后的关窗是否可以继续，只由同一GUI线程观察窗口句柄。
+HWND OpenVideoPreviewWindow(HWND owner, const std::wstring& file, std::optional<double> initialSeconds) {
+    return OpenPreview(owner, file, initialSeconds, nullptr);
+}
+
+HWND OpenTimelinePreviewWindow(HWND owner, std::shared_ptr<const TimelinePreviewFile> file) {
+    if (!file) throw std::invalid_argument("没有可播放的作品预览。");
+    auto path = file->Path().native();
+    return OpenPreview(owner, path, std::nullopt, std::move(file));
+}
+
+/**
+ * 功能：检查视频预览窗口是否仍存在。
+ * 参数：无。
+ * 返回：窗口仍存在时为true。
+ */
 bool IsVideoPreviewWindowOpen() { return currentWindow && IsWindow(currentWindow); }
-// 原主窗收到关闭请求时只投递WM_CLOSE，随后继续自己的消息循环，不在这里同步等播放结束。
+
+/**
+ * 功能：向视频预览窗口投递正常关闭请求。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void RequestVideoPreviewClose() {
     if (IsVideoPreviewWindowOpen() && !PostMessageW(currentWindow, WM_CLOSE, 0, 0))
         throw std::runtime_error("Request preview window close failed");
 }
-// 主窗和CLI循环先交这里处理Tab等控件导航；普通消息仍由各自DispatchMessage分发。
+
+/**
+ * 功能：处理视频预览窗口的键盘导航消息。
+ * 参数：message — 输入/输出参数：消息循环取得的Windows消息。
+ * 返回：true表示消息已处理，false表示调用方继续分发。
+ */
 bool ProcessVideoPreviewMessage(MSG& message) {
     return IsVideoPreviewWindowOpen() && IsDialogMessageW(currentWindow, &message);
 }
 
-// --preview没有原主窗的消息循环，所以在建立同一预览窗口后，从这里处理消息直到WM_QUIT。
-// GetMessage异常时也销毁窗口，让VideoPlayer析构真实停止/join，不能让局部状态先于线程失效。
+/**
+ * 功能：运行独立视频预览窗口的消息循环。
+ * 参数：file — 本地输入文件路径（Windows宽字符串）。
+ * 返回：预览窗口退出码；播放失败时非0。
+ */
 int RunVideoPreviewWindow(const std::wstring& file) {
     HWND window = OpenVideoPreviewWindow(nullptr, file);
     if (!window) return 0; // 文件对话框取消，不代表媒体处理失败。

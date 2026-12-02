@@ -1,4 +1,4 @@
-"""S03 independent content/timestamp/cancellation verification; no FFmpeg command line."""
+"""验证MP4转码内容、时间戳和取消，不依赖FFmpeg命令行。"""
 from pathlib import Path
 import hashlib
 import json
@@ -16,12 +16,30 @@ work.mkdir(parents=True)
 checks, outputs = [], []
 
 def run(program, args, code=0):
+    """运行测试命令，检查退出码，并记录或返回输出。
+
+    参数：
+        program：要运行的程序路径。
+        args：传给测试程序的参数列表。
+        code：预期退出码。
+    返回：
+        检查通过后的标准输出文字；部分脚本还合并标准错误。
+    """
     process = subprocess.run([str(program), *map(str, args)], capture_output=True, timeout=60)
     text = (process.stdout + process.stderr).decode('utf-8', errors='replace')
     assert process.returncode == code, (args, process.returncode, text)
     return text
 
 def export(source, name, options=()):
+    """执行一组转码导出，并核对输出指标。
+
+    参数：
+        source：已知输入素材路径。
+        name：本次输出文件名。
+        options：附加命令行选项。
+    返回：
+        (输出路径, 导出指标字典, 成片检查字典)三元组。
+    """
     path = work / name
     text = run(exe, ['--export', source, path, *options])
     metrics = json.loads(re.search(r'METRICS_BEGIN\s*(\{.*?\})\s*METRICS_END', text, re.S)[1])
@@ -33,7 +51,14 @@ def export(source, name, options=()):
     return path, metrics, inspect
 
 def read_pcm(path):
-    # WAV output may be extensible and contain extra chunks; walk RIFF, don't assume 44 bytes.
+    # WAV可能包含扩展格式和额外块，应遍历RIFF而非跳过固定44字节。
+    """读取WAV的PCM数据块，转换为可计算的数值样本。
+
+    参数：
+        path：要读取或生成的文件路径，具体用途见功能说明。
+    返回：
+        WAV左声道的整数PCM样本列表。
+    """
     data = path.read_bytes()
     assert data[:4] == b'RIFF' and data[8:12] == b'WAVE'
     offset, pcm = 12, None
@@ -49,6 +74,13 @@ def read_pcm(path):
     return [x[0] for x in struct.iter_unpack('<hh', pcm)]
 
 def frequency(samples):
+    """用过零次数估计48kHz测试声音的频率。
+
+    参数：
+        samples：待核对或分析的音频样本；check_wav中表示可选的预期音频帧数。
+    返回：
+        估计频率，Hz。
+    """
     crossings = sum(a <= 0 < b for a, b in zip(samples, samples[1:]))
     return crossings * 48000 / len(samples)
 

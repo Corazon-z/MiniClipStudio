@@ -1,5 +1,4 @@
-// 测试程序在当前线程创建WASAPI会话，持续送静音样本，检查IAudioClock换算与暂停/重置语义。
-// 设备/驱动不可用时明确失败，不把未运行的硬件检查当作通过；旧S04回归由原测试单独执行。
+// 用途：验证WASAPI设备时钟、暂停和缓冲重置。
 #include "PreviewClockTests.h"
 #include "../../src/platform/windows/output/WasapiOutput.h"
 #include "../../src/media/audio/AudioDecode.h"
@@ -12,19 +11,34 @@
 #include <vector>
 
 namespace {
-// 每个断言失败都交给LifecycleTests入口报告，不能只打印错误后继续声称通过。
+
+/**
+ * 功能：验证测试条件，不成立时抛出带说明的异常。
+ * 参数：value — 待验证的测试条件。
+ * 参数：message — 检查失败时使用的错误说明。
+ * 返回：无返回值。
+ */
 void RequireClock(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
-// 按设备当前空位补静音，保持输出连续，不让人为断粮影响时钟推进测试。
+
+/**
+ * 功能：向设备写入当前能够接收的静音帧。
+ * 参数：output — 已打开的音频设备输出对象。
+ * 参数：silence — 自有的双声道float静音样本。
+ * 返回：无返回值。
+ */
 void SupplySilence(miniclip::WasapiOutput& output, const std::vector<float>& silence) {
     const UINT32 available = output.Capacity() - output.Padding();
     if (available) output.Write(silence.data(), available, 0);
 }
 }
 
-// 独立硬件验证先连续播放约300ms，再暂停确认冻结；恢复后Reset，检查待播数据和设备流位置归零。
-// 最后在新设备时间段再次启动，证明Reset没有留下旧位置或破坏下一次播放。
+/**
+ * 功能：检查真实音频设备时钟及暂停、重置行为。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void TestPreviewClock() {
     using namespace miniclip;
     WasapiOutput output;

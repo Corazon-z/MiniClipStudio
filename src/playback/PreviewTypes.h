@@ -1,5 +1,4 @@
-// S05用这些普通数据把文件解码、播放调度和窗口绘制连接起来。
-// 时间都先减去同一个文件起点；generation标记结果属于哪次播放/跳转，旧结果不能进入新画面。
+// 用途：定义预览画面、音频块、共同时间信息和取消控制。
 #pragma once
 #include <array>
 #include <atomic>
@@ -25,13 +24,28 @@ struct PreviewReadControl {
     const std::atomic<bool>& stop;
     const std::atomic<uint64_t>& requestedGeneration;
     uint64_t generation;
-    // 读文件和等待入队时都检查同一个请求，停止或新跳转到来后丢掉本次在途工作。
+
+    /**
+     * 功能：检查是否停止，或当前跳转代次是否已过期。
+     * 参数：无。
+     * 返回：非0表示应中断输入，0表示继续。
+     */
     bool Interrupted() const { return stop.load() || requestedGeneration.load() != generation; }
-    // 同步解码函数用专用异常返回调度层，不把用户跳转误报成坏文件。
+
+    /**
+     * 功能：检查停止或跳转代次，失效时抛PreviewInterrupted。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void Check() const;
 };
 struct PreviewInterrupted : std::runtime_error {
-    // 请求被替换或停止时，只取消当前解码代次，下一代仍可重新打开输入。
+
+    /**
+     * 功能：创建预览停止或旧代失效的专用异常。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     PreviewInterrupted() : std::runtime_error("Preview request superseded or stopped") {}
 };
 struct PreviewPicture {

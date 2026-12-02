@@ -1,6 +1,4 @@
-﻿// 这个文件实现wmain带参数启动时的命令选择。S01调用探测，S02导出视频首帧，
-// S03转码导出，S04播放音轨，S05打开预览窗口；录音、转WAV和测试声音复用S00保存链路。
-// 各分支只检查参数、调用已有媒体接口并显示结果，不重复实现解码器或调用ffmpeg程序。
+﻿// 用途：分发命令行媒体功能，并运行录音、WAV转换等小实验。
 #include "AudioCommands.h"
 #include "TranscodeCommands.h"
 #include "PlaybackCommands.h"
@@ -18,8 +16,12 @@
 #include <stdexcept>
 namespace miniclip {
 namespace {
-// --convert接到Windows宽字符路径后，用这里转换成FFmpeg输入需要的UTF-8。
-// WideCharToMultiByte先计算长度再转换，并检查无效Unicode；强转指针不能代替文字编码转换。
+
+/**
+ * 功能：把Windows宽字符串转换为UTF-8。
+ * 参数：value — 待转成UTF-8的Windows宽字符串。
+ * 返回：转换后的自有字符串；转换失败按本函数错误路径处理。
+ */
 std::string Utf8(const std::wstring& value) {
     int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
     if (!n && !value.empty()) throw std::runtime_error("Invalid Unicode argument");
@@ -29,15 +31,24 @@ std::string Utf8(const std::wstring& value) {
     return result;
 }
 }
-// S00录音、文件转WAV和合成声音完成后共用这个结果输出，按48kHz把样本数换成秒。
-// 这些早期实验把成功和明确取消都视为退出码0；S03/S04取消返回3，不能混用两套约定。
+
+/**
+ * 功能：打印录音结果，并换算成进程退出码。
+ * 参数：result — 待检查的录音结果。
+ * 返回：0表示录音成功或明确取消，1表示失败。
+ */
 int PrintResult(const CaptureResult& result) {
     std::printf("%s; samples=%lld, seconds=%.6f\n", result.message.c_str(),
         static_cast<long long>(result.samples), result.samples / 48000.0);
     return result.success || result.cancelled ? 0 : 1;
 }
-// wmain在argc>1时调用这里，先用argv[1]确定操作，再检查对应参数数目。
-// --export和--play进入专用CLI函数；S01/S02直接调用媒体接口；录音相关分支准备参数后共用RunAudioCapture。
+
+/**
+ * 功能：解析命令行参数，调用对应的媒体功能。
+ * 参数：argc — 启动参数个数，包含程序名。
+ * 参数：argv — 启动参数数组，Windows宽字符串。
+ * 返回：进程退出码；各子命令约定见对应入口。
+ */
 int RunAudioCommands(int argc, wchar_t** argv) {
     std::wstring command = argv[1];
     if (command == L"--camera" && argc == 2) return RunCameraWindow();
@@ -101,7 +112,13 @@ int RunAudioCommands(int argc, wchar_t** argv) {
             CaptureResult result;
             // 这个测试lambda在新线程中调用RunAudioCapture，主CLI稍后写cancel并join。
             // options/cancel/progress/result都必须活到join结束；窗口不能照搬这里的阻塞等待。
-            std::thread worker([&] { result = RunAudioCapture(options, cancel, progress); });
+            std::thread worker(
+            /**
+             * 功能：执行音频采集并记录结果。
+             * 参数：无；外部状态由捕获列表提供。
+             * 返回：无返回值。
+             */
+            [&] { result = RunAudioCapture(options, cancel, progress); });
             std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
             // 从发出取消到join返回计时，不包括前面的实验等待；实际仍包含未完成的设备操作。
             auto start = std::chrono::steady_clock::now();

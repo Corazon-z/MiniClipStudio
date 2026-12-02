@@ -1,4 +1,4 @@
-"""Repeatable S03 CPU baseline; numbers are observations, never a promised speedup."""
+"""重复测量转码的CPU基线；结果是本次观测，不代表通用加速。"""
 import argparse
 import hashlib
 import json

@@ -1,18 +1,22 @@
-// 窗口只选择参数、发后台任务并绘图；50ms定时器取最新图与状态，不在按钮回调里采集或编码。
+// 用途：拍摄与区域录屏界面，负责参数选择、预览绘图和安全退出。
 #define NOMINMAX
 #include "CameraWindow.h"
 #include "ConsoleStopSignal.h"
 #include "../../src/capture/session/CameraSession.h"
 #include "../../src/platform/windows/output/VideoSurface.h"
 #include <commdlg.h>
+#include <shellapi.h>
 #include <cstdio>
 #pragma comment(lib, "Comdlg32.lib")
+#pragma comment(lib, "Shell32.lib")
 namespace miniclip {
 namespace {
 constexpr wchar_t ClassName[] = L"MiniClipStudioCamera";
 constexpr int CameraBox = 3101, ModeBox = 3102, MicrophoneBox = 3103, Refresh = 3104;
 constexpr int Preview = 3105, Record = 3106, Stop = 3107, Countdown = 3108, OutputFps = 3109, Status = 3110;
 constexpr int SourceBox = 3111, RegionButton = 3112, StopHotkey = 1;
+constexpr int Stream = 3113, Watch = 3114;
+enum class CaptureAction { Preview, Record, Stream };
 HWND current = nullptr; // 仅GUI线程访问。
 struct WindowData {
     CameraSession session;
@@ -31,10 +35,25 @@ struct WindowData {
 // 对话框结束前保留窗口数据；Ctrl+C可先记关闭请求，返回后再由Poll真正销毁。
 struct OptionDialogScope {
     WindowData& data;
+    /**
+     * 功能：标记正在选择参数，暂缓销毁窗口数据。
+     * 参数：value — 需要保护的窗口数据，对话框结束前不能销毁。
+     * 返回：无（构造函数）。
+     */
     explicit OptionDialogScope(WindowData& value) : data(value) { data.choosingOptions = true; }
+    /**
+     * 功能：结束参数选择标记，允许后续轮询销毁窗口。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~OptionDialogScope() { data.choosingOptions = false; }
 };
-// 错误、设备名和状态是UTF-8；控件使用UTF-16，不允许用指针强转替换编码转换。
+
+/**
+ * 功能：把UTF-8文字转换为Windows宽字符串。
+ * 参数：text — 待显示、转换或校验的文字；UTF-8与宽字符串按声明区分。
+ * 返回：转换后的自有字符串；转换失败按本函数错误路径处理。
+ */
 std::wstring Wide(const std::string& text) {
     int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
     if (!size) return text.empty() ? L"" : L"无效UTF-8状态";
@@ -42,34 +61,73 @@ std::wstring Wide(const std::string& text) {
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), value.data(), size)) return L"文字转换失败";
     return value;
 }
-// 创建控件统一检查；布局调整只影响GUI，媒体线程不持有HDC。
+
+/**
+ * 功能：创建一个拍摄窗口控件，失败时抛异常。
+ * 参数：parent — 父窗口句柄。
+ * 参数：type — Windows控件类名，如BUTTON或EDIT。
+ * 参数：caption — 控件显示文字。
+ * 参数：style — 控件的Windows样式标志。
+ * 参数：id — 控件编号。
+ * 参数：x — 横坐标，像素。
+ * 参数：y — 纵坐标，像素。
+ * 参数：w — 宽度，像素。
+ * 参数：h — 高度，像素。
+ * 返回：新控件的窗口句柄；创建失败时抛异常。
+ */
 HWND Control(HWND parent, const wchar_t* type, const wchar_t* caption, DWORD style, int id, int x, int y, int w, int h) {
     HWND child = CreateWindowW(type, caption, WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
         x, y, w, h, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
     if (!child) throw std::runtime_error("Create camera control failed");
     return child;
 }
-// 模式任务完成后重填，不把后台vector的裸地址塞进组合框item data。
+
+/**
+ * 功能：向指定下拉框追加一项UTF-8文字。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：id — 控件编号。
+ * 参数：text — 待显示、转换或校验的文字；UTF-8与宽字符串按声明区分。
+ * 返回：无返回值。
+ */
 void Add(HWND window, int id, const std::string& text) {
     if (SendDlgItemMessageW(window, id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Wide(text).c_str())) < 0)
         throw std::runtime_error("Fill camera selection failed");
 }
-// 组合框选项必须同时满足Windows返回值和当前自有vector范围。
+
+/**
+ * 功能：读取当前选择，并检查其是否位于自有列表范围内。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：id — 控件编号。
+ * 参数：count — 自有列表中的有效元素数量。
+ * 返回：有效选项下标；未选中或越界时抛异常。
+ */
 int Selected(HWND window, int id, size_t count) {
     LRESULT value = SendDlgItemMessageW(window, id, CB_GETCURSEL, 0, 0);
     if (value < 0 || static_cast<size_t>(value) >= count) throw std::runtime_error("请选择有效设备/模式");
     return static_cast<int>(value);
 }
-// 共享一处更新区域说明，刷新设备/切换来源时也不能把旧摄像头模式误显示为录屏范围。
+
+/**
+ * 功能：在界面显示已选录屏区域，或提示先拖选区域。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：data — 窗口拥有的会话、控件和画面状态；只在GUI线程访问。
+ * 返回：无返回值。
+ */
 void ShowRegion(HWND window, const WindowData& data) {
     SendDlgItemMessageW(window, ModeBox, CB_RESETCONTENT, 0, 0);
     const auto& region = data.region;
     const std::string text = region ? "区域: (" + std::to_string(region->left) + ", " + std::to_string(region->top)
         + ") " + std::to_string(region->width) + "x" + std::to_string(region->height) + "；Ctrl+Shift+F9停止"
-        : "请先点击右侧按钮拖选区域；首版区域录屏只保存画面";
+        : "请先点击右侧按钮拖选区域，再选择预览、录制或直播";
     Add(window, ModeBox, text); SendDlgItemMessageW(window, ModeBox, CB_SETCURSEL, 0, 0);
 }
-// 工作中只能停止；设备查询不可假取消完成，窗口关闭也继续等真正退出。
+
+/**
+ * 功能：按录制来源及会话状态，更新拍摄窗口按钮。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：data — 窗口拥有的会话、控件和画面状态；只在GUI线程访问。
+ * 返回：无返回值。
+ */
 void Buttons(HWND window, const WindowData& data) {
     const bool idle = !data.session.Active() && !data.closing;
     const bool screen = SendDlgItemMessageW(window, SourceBox, CB_GETCURSEL, 0, 0) == 1;
@@ -78,15 +136,28 @@ void Buttons(HWND window, const WindowData& data) {
     EnableWindow(GetDlgItem(window, RegionButton), idle && screen);
     const bool ready = idle && (screen ? data.region.has_value() : !data.cameras.empty() && !data.modes.empty());
     EnableWindow(GetDlgItem(window, Preview), ready); EnableWindow(GetDlgItem(window, Record), ready);
+    EnableWindow(GetDlgItem(window, Stream), ready && screen);
+    EnableWindow(GetDlgItem(window, Watch), screen && !data.closing);
     EnableWindow(GetDlgItem(window, Stop), data.session.Active() && data.session.Snapshot().task == CameraTask::Capture);
 }
-// 查询选中摄像头，先清旧模式，避免用户误用上一设备能力。
+
+/**
+ * 功能：清除旧模式，并异步查询所选摄像头的新模式。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：data — 窗口拥有的会话、控件和画面状态；只在GUI线程访问。
+ * 返回：无返回值。
+ */
 void Modes(HWND window, WindowData& data) {
     data.modes.clear(); SendDlgItemMessageW(window, ModeBox, CB_RESETCONTENT, 0, 0);
     data.session.QueryModes(data.cameras.at(Selected(window, CameraBox, data.cameras.size())).name);
     Buttons(window, data);
 }
-// 保存对话框只选择新路径；原子防覆盖仍由Mp4Output在发布时负责。
+
+/**
+ * 功能：打开保存对话框，选择新的MP4输出路径。
+ * 参数：window — 当前操作的窗口句柄。
+ * 返回：选中的输出路径；用户取消时为空字符串。
+ */
 std::wstring Output(HWND window) {
     wchar_t path[32768]{};
     SYSTEMTIME time{}; GetLocalTime(&time);
@@ -101,10 +172,20 @@ std::wstring Output(HWND window) {
     }
     return path;
 }
-// 一次新采集先复制所有选项；预览与录制分开开始，不隐含无缝中途切换。
-void StartCapture(HWND window, WindowData& data, bool recording) {
+
+/**
+ * 功能：读取界面选项，在后台开始预览、录制或直播。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：data — 窗口拥有的会话、控件和画面状态；只在GUI线程访问。
+ * 参数：action — 本次采集任务。
+ * 返回：无返回值。
+ */
+void StartCapture(HWND window, WindowData& data, CaptureAction action) {
     CameraCaptureOptions options;
     const bool screen = SendDlgItemMessageW(window, SourceBox, CB_GETCURSEL, 0, 0) == 1;
+    const bool recording = action == CaptureAction::Record;
+    options.streamToLocal = action == CaptureAction::Stream;
+    if (options.streamToLocal && !screen) throw std::runtime_error("请先切换到手动区域录屏");
     if (screen) {
         if (!data.region) throw std::runtime_error("请先拖选录屏区域");
         options.screenRegion = data.region;
@@ -117,6 +198,8 @@ void StartCapture(HWND window, WindowData& data, bool recording) {
     BOOL valid = FALSE;
     options.outputFps = GetDlgItemInt(window, OutputFps, &valid, FALSE);
     if (!valid || options.outputFps < 1 || options.outputFps > 120) throw std::runtime_error("输出帧率需为1—120整数");
+    if (options.streamToLocal && options.outputFps > LocalStreamMaxFps)
+        throw std::runtime_error("本机直播帧率需为 1—30");
     options.countdownSeconds = GetDlgItemInt(window, Countdown, &valid, FALSE);
     if (!valid || options.countdownSeconds > 10) throw std::runtime_error("倒计时需为0—10秒");
     if (recording) {
@@ -125,17 +208,24 @@ void StartCapture(HWND window, WindowData& data, bool recording) {
         if (options.outputFile.empty() || data.closing) return;
     }
     data.picture.reset(); InvalidateRect(window, &data.viewport, FALSE);
-    if (screen && recording) {
+    if (screen && (recording || options.streamToLocal)) {
         if (!RegisterHotKey(window, StopHotkey, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F9))
             throw std::runtime_error("Ctrl+Shift+F9已被占用，无法建立录屏停止快捷键");
         data.stopHotkey = true;
     }
     try { data.session.Start(options); }
     catch (...) { if (data.stopHotkey) UnregisterHotKey(window, StopHotkey); data.stopHotkey = false; throw; }
+    SetDlgItemTextW(window, Stop, options.streamToLocal ? L"停止直播" : L"停止并保存");
     Buttons(window, data);
     if (screen && recording) { data.restoreAfterCapture = true; ShowWindow(window, SW_MINIMIZE); }
 }
-// 定时器在GUI取快照/最新图；join后再处理设备结果，完成状态不代表可以提前销毁线程。
+
+/**
+ * 功能：轮询后台任务，显示结果并回收已退出线程。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：data — 窗口拥有的会话、控件和画面状态；只在GUI线程访问。
+ * 返回：无返回值。
+ */
 void Poll(HWND window, WindowData& data) {
     if (!data.owner && ConsoleStopSignal::TakeRequest()) {
         SendMessageW(window, WM_CLOSE, 0, 0);
@@ -150,8 +240,12 @@ void Poll(HWND window, WindowData& data) {
     if (data.session.Active() && data.session.TryJoin()) {
         snapshot = data.session.Snapshot(); // 线程可能恰在前一次快照后结束，join后重新读取最终结果。
         if (data.stopHotkey) { UnregisterHotKey(window, StopHotkey); data.stopHotkey = false; }
+        SetDlgItemTextW(window, Stop, L"停止并保存");
         if (data.restoreAfterCapture && !data.closing) { data.restoreAfterCapture = false; ShowWindow(window, SW_RESTORE); }
-        if (data.closing) { DestroyWindow(window); return; }
+        if (data.closing) {
+            if (!data.choosingOptions) DestroyWindow(window);
+            return;
+        }
         if (snapshot.state == CameraState::Completed && snapshot.task == CameraTask::Devices) {
             data.cameras = snapshot.cameras; data.microphones = snapshot.microphones;
             SendDlgItemMessageW(window, CameraBox, CB_RESETCONTENT, 0, 0);
@@ -172,7 +266,15 @@ void Poll(HWND window, WindowData& data) {
     }
     Buttons(window, data);
 }
-// 所有Windows回调都接住C++异常；WM_CLOSE先停，WM_TIMER确认真实回收后才销毁。
+
+/**
+ * 功能：分发拍摄窗口消息，处理控件、绘图和安全关闭。
+ * 参数：window — 当前操作的窗口句柄。
+ * 参数：message — Windows消息或待显示的说明。
+ * 参数：wParam — Windows消息附带的整数或句柄参数。
+ * 参数：lParam — Windows消息附带的位置、指针等参数，按消息类型解释。
+ * 返回：Windows消息处理结果，未接管的消息交默认窗口过程。
+ */
 LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     auto* data = reinterpret_cast<WindowData*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) {
@@ -198,11 +300,13 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wParam, LPARAM lPar
             Control(window, L"BUTTON", L"只预览", 0, Preview, 315, 122, 110, 28);
             Control(window, L"BUTTON", L"录制MP4…", 0, Record, 440, 122, 130, 28);
             Control(window, L"BUTTON", L"停止并保存", 0, Stop, 585, 122, 145, 28);
-            Control(window, L"EDIT", L"正在查询设备…", WS_BORDER | ES_READONLY | ES_AUTOHSCROLL, Status, 12, 162, 720, 28);
+            Control(window, L"BUTTON", L"本机直播（无声）", 0, Stream, 12, 158, 155, 28);
+            Control(window, L"BUTTON", L"打开观看页", 0, Watch, 178, 158, 130, 28);
+            Control(window, L"EDIT", L"正在查询设备…", WS_BORDER | ES_READONLY | ES_AUTOHSCROLL, Status, 12, 198, 720, 28);
             if (!SetTimer(window, 1, 50, nullptr)) throw std::runtime_error("Create camera timer failed");
             return 0;
         case WM_SIZE:
-            GetClientRect(window, &data->viewport); data->viewport.top = 202;
+            GetClientRect(window, &data->viewport); data->viewport.top = 238;
             if (data->viewport.bottom < data->viewport.top) data->viewport.bottom = data->viewport.top;
             InvalidateRect(window, nullptr, FALSE); return 0;
         case WM_COMMAND:
@@ -218,10 +322,24 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wParam, LPARAM lPar
             if (LOWORD(wParam) == CameraBox && HIWORD(wParam) == CBN_SELCHANGE && !data->session.Active()) Modes(window, *data);
             if (HIWORD(wParam) != BN_CLICKED) return 0;
             if (LOWORD(wParam) == Stop) data->session.Stop();
+            if (LOWORD(wParam) == Watch && IsWindowEnabled(GetDlgItem(window, Watch))) {
+                const auto opened = ShellExecuteW(window, L"open", LocalWatchPage, nullptr, nullptr, SW_SHOWNORMAL);
+                if (reinterpret_cast<INT_PTR>(opened) <= 32) {
+                    OptionDialogScope dialog(*data);
+                    MessageBoxW(window, LocalWatchPage, L"请在浏览器中打开", MB_OK | MB_ICONINFORMATION);
+                }
+            }
             if (!data->session.Active() && !data->closing) {
                 if (LOWORD(wParam) == Refresh) { data->modes.clear(); SendDlgItemMessageW(window, ModeBox, CB_RESETCONTENT, 0, 0); data->session.QueryDevices(); }
-                if (LOWORD(wParam) == Preview) StartCapture(window, *data, false);
-                if (LOWORD(wParam) == Record) StartCapture(window, *data, true);
+                if (LOWORD(wParam) == Preview) StartCapture(window, *data, CaptureAction::Preview);
+                if (LOWORD(wParam) == Record) StartCapture(window, *data, CaptureAction::Record);
+                if (LOWORD(wParam) == Stream && IsWindowEnabled(GetDlgItem(window, Stream))) {
+                    try { StartCapture(window, *data, CaptureAction::Stream); }
+                    catch (const std::exception& error) {
+                        OptionDialogScope dialog(*data);
+                        MessageBoxW(window, Wide(error.what()).c_str(), L"无法开始本机直播", MB_OK | MB_ICONWARNING);
+                    }
+                }
                 if (LOWORD(wParam) == RegionButton) {
                     OptionDialogScope dialog(*data);
                     const auto selected = SelectScreenRegion(window);
@@ -263,7 +381,12 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wParam, LPARAM lPar
     return DefWindowProcW(window, message, wParam, lParam);
 }
 }
-// CreateWindow成功后窗口才拥有data；后台枚举从返回前启动，不在WM_CREATE等待设备。
+
+/**
+ * 功能：打开或激活拍摄与区域录屏窗口。
+ * 参数：owner — 所属窗口句柄；空句柄表示独立窗口。
+ * 返回：拍摄窗口句柄；创建失败时抛异常。
+ */
 HWND OpenCameraWindow(HWND owner) {
     if (IsCameraWindowOpen()) { SetForegroundWindow(current); return current; }
     WNDCLASSW type{}; type.lpfnWndProc = Procedure; type.hInstance = GetModuleHandleW(nullptr);
@@ -279,12 +402,32 @@ HWND OpenCameraWindow(HWND owner) {
     catch (...) { DestroyWindow(window); throw; }
     ShowWindow(window, SW_SHOW); return window;
 }
+/**
+ * 功能：检查拍摄窗口是否仍存在。
+ * 参数：无。
+ * 返回：窗口仍存在时为true。
+ */
 bool IsCameraWindowOpen() { return current && IsWindow(current); }
+/**
+ * 功能：向拍摄窗口投递正常关闭请求。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void RequestCameraClose() {
     if (IsCameraWindowOpen() && !PostMessageW(current, WM_CLOSE, 0, 0)) throw std::runtime_error("Request camera close failed");
 }
+/**
+ * 功能：处理拍摄窗口内的Tab等键盘导航消息。
+ * 参数：message — 输入/输出参数：消息循环取得的Windows消息。
+ * 返回：true表示消息已处理，false表示调用方继续分发。
+ */
 bool ProcessCameraMessage(MSG& message) { return IsCameraWindowOpen() && IsDialogMessageW(current, &message); }
-// CLI窗口和主窗口共用界面；消息循环异常退出时析构仍真实回收后台线程。
+
+/**
+ * 功能：运行独立拍摄窗口的消息循环。
+ * 参数：无。
+ * 返回：窗口消息循环的退出码；消息读取失败时抛异常。
+ */
 int RunCameraWindow() {
     HWND window = OpenCameraWindow(nullptr);
     MSG message{}; int code;

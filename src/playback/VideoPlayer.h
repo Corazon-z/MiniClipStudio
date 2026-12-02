@@ -1,5 +1,4 @@
-// VideoPlayer把S05的两路文件解码、WASAPI主时钟和窗口画面交付组织成一次可控制的播放。
-// 控制线程只发请求，Run拥有设备，两个生产线程各自拥有FFmpeg输入；固定队列和单帧邮箱限制提前积压。
+// 用途：按共同时间协调音视频预览、暂停、跳转和停止。
 #pragma once
 #include "PreviewTypes.h"
 #include "AudioPlayer.h"
@@ -24,46 +23,154 @@ struct VideoPlaybackSnapshot {
 class VideoPlayer {
 public:
     static constexpr size_t VideoCapacity = 3, AudioCapacity = 8;
-    // 窗口或测试先建空闲会话，Start之前不打开输入/设备，也不创建线程。
+
+    /**
+     * 功能：初始化VideoPlayer，建立空闲状态。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     VideoPlayer() = default;
-    // 最后一个所有者退出前真实停止并回收，不能留下后台访问已失效成员。
+
+    /**
+     * 功能：停止预览并回收全部工作线程。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~VideoPlayer();
-    // 线程、设备与队列只有一份管理关系，禁止复制构造。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     VideoPlayer(const VideoPlayer&) = delete;
-    // 赋值同样不能复制这组所有权。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     VideoPlayer& operator=(const VideoPlayer&) = delete;
-    // GUI的回调仅PostMessage唤醒窗口；没有回调时测试/CLI也可轮询TakePicture。
+
+    /**
+     * 功能：初始化新播放请求，并启动后台播放线程。
+     * 参数：file — 本地输入文件路径（Windows宽字符串）。
+     * 参数：frameReady — 可选的新画面通知；调用方只应发送轻量通知，勿阻塞生产线程。
+     * 参数：startSeconds — 播放起点，秒。
+     * 参数：paused — true表示暂停，false表示继续。
+     * 返回：无返回值。
+     */
     void Start(const std::wstring& file, std::function<void()> frameReady = {}, double startSeconds = 0, bool paused = false);
-    // 暂停/继续只发布意图，Run在自己的线程冻结设备或单调时钟。
+
+    /**
+     * 功能：发布暂停或继续请求，由播放线程操作设备。
+     * 参数：paused — true表示暂停，false表示继续。
+     * 返回：无返回值。
+     */
     void SetPaused(bool paused);
-    // 新目标立即递增代次并让旧显示失效；自然结束回收后还能在同一文件重新定位。
+
+    /**
+     * 功能：请求跳转并更新代次，使旧队列和画面失效。
+     * 参数：seconds — 时间位置或时长，秒。
+     * 返回：新请求的代次编号；跳转由后台继续完成。
+     */
     uint64_t Seek(double seconds);
-    // 关窗/停止先唤醒所有等待，再由Run收回设备与生产者，TryJoin确认真正结束。
+
+    /**
+     * 功能：发出合作停止请求，实际退出由工作线程完成。
+     * 参数：无。
+     * 返回：无返回值。
+     * 注意：只提出请求，不保证线程已退出；销毁前还须真实join。
+     */
     void Stop();
-    // 软件音量只改变随后交付的样本，允许0静音和1原音量。
+
+    /**
+     * 功能：设置后续提交样本的音量，不修改系统总音量。
+     * 参数：volume — 音量增益，0为静音、1为原音量。
+     * 返回：无返回值。
+     */
     void SetVolume(float volume);
-    // 界面取得锁内复制的状态，不直接访问正在修改的队列或Windows接口。
+
+    /**
+     * 功能：在锁保护下复制一份一致的会话状态。
+     * 参数：无。
+     * 返回：VideoPlaybackSnapshot状态副本，不借用可变的内部状态。
+     */
     VideoPlaybackSnapshot Snapshot() const;
-    // 取当前请求最新画面并确认通知；旧代次立即返回空，GUI绘制前还应检查Generation。
+
+    /**
+     * 功能：取得最新画面的共享所有权，不借用临时像素地址。
+     * 参数：无。
+     * 返回：当前可用画面的共享智能指针；无可用画面或代次不符时为空。
+     * 注意：像素由共享智能指针保活，调用方不要另行释放裸地址。
+     */
     std::shared_ptr<const PreviewPicture> TakePicture();
-    // GUI绘制前最后确认请求编号，旧通知不能让上一代画面回流。
+
+    /**
+     * 功能：读取当前播放请求的代次编号。
+     * 参数：无。
+     * 返回：当前请求代次，供丢弃旧结果。
+     */
     uint64_t Generation() const { return generation_.load(); }
-    // GUI绘制成功后反馈实际WM_PAINT的时间观测；与提前发布邮箱的调度指标分开记录。
+
+    /**
+     * 功能：记录当前代画面实际完成绘制的次数和迟到量。
+     * 参数：generation — 画面所属的播放请求代次。
+     * 参数：ptsUs — 画面显示时间，微秒。
+     * 参数：durationUs — 画面持续时间，微秒。
+     * 返回：无返回值。
+     */
     void ReportPainted(uint64_t generation, int64_t ptsUs, int64_t durationUs);
-    // 零等待观察消费线程，真实退出后才回收，不在GUI上等完整视频。
+
+    /**
+     * 功能：零等待检查工作线程，确认退出后再回收。
+     * 参数：无。
+     * 返回：线程已退出并回收时为true；否则为false。
+     */
     bool TryJoin();
-    // 只供控制线程判断是否仍有待回收线程；joinable不等于仍在运行。
+
+    /**
+     * 功能：检查会话是否仍持有尚未回收的工作线程。
+     * 参数：无。
+     * 返回：仍有需要回收的线程时为true；不代表线程一定还在执行。
+     */
     bool Active() const { return worker_.joinable(); }
-    // 析构和入口异常的兜底仍真实join，不用detach或超时冒充已退出。
+
+    /**
+     * 功能：请求停止并等待线程真正退出，完成退出兜底。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void Shutdown();
 private:
-    // 协调设备消费、主时钟和画面发布，并在所有退出路径停止/回收两路生产者。
+
+    /**
+     * 功能：消费有限队列，驱动设备输出并更新播放状态。
+     * 参数：file — 本地输入文件路径（Windows宽字符串）。
+     * 返回：无返回值。
+     */
     void Run(std::wstring file);
-    // 当前代次的视频输入只由这个生产线程使用，入队前再次核对代次和有限容量。
+
+    /**
+     * 功能：独立解码视频，按代次交付到有界画面队列。
+     * 参数：source — 自有预览源信息，包含所选轨道和共同时间原点。
+     * 返回：无返回值。
+     */
     void ProduceVideo(PreviewSource source);
-    // 独立音轨输入提供带绝对媒体采样位置的PCM，不受视频队列堵塞影响。
+
+    /**
+     * 功能：独立解码音轨，按代次交付到有界PCM队列。
+     * 参数：source — 自有预览源信息，包含所选轨道和共同时间原点。
+     * 返回：无返回值。
+     */
     void ProduceAudio(PreviewSource source);
-    // 同代次新图替换邮箱，再在锁外合并通知窗口；回调不借出帧内部地址。
+
+    /**
+     * 功能：发布当前代画面，合并通知并记录时钟观测。
+     * 参数：picture — 共享拥有像素的画面；发布后由智能指针管理寿命。
+     * 参数：clockUs — 当前播放时钟位置，微秒。
+     * 返回：无返回值。
+     */
     void Publish(std::shared_ptr<const PreviewPicture> picture, int64_t clockUs);
     mutable std::mutex mutex_;
     std::condition_variable changed_;

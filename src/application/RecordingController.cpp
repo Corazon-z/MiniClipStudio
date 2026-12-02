@@ -1,13 +1,21 @@
-﻿// 这个文件实现窗口的后台任务生命周期，把S00录音/枚举、S01探测从消息回调移到worker。
-// 窗口只提交任务、发停止请求并定时查看结果；本文件负责持有Job、启动线程和确认真实退出。
+﻿// 用途：持有后台任务与线程，管理启动、停止和真实回收。
 #include "RecordingController.h"
 #include <Windows.h>
 #include <stdexcept>
 namespace miniclip {
-// 管理者销毁时仍按Shutdown顺序停止、join和释放，不能让worker借用一个已不存在的Job。
+
+/**
+ * 功能：停止任务并真实等待后台线程退出。
+ * 参数：无。
+ * 返回：无（析构函数）。
+ */
 RecordingController::~RecordingController() { Shutdown(); }
-// StartJob调用这里提交任务；先接管Job，再创建worker，按TaskKind调用对应媒体函数。
-// 线程创建失败要恢复空状态；线程内的业务异常则写入结果，留给窗口在join后显示。
+
+/**
+ * 功能：接管任务，并启动后台录音或查询线程。
+ * 参数：job — 转移给控制器的任务独占智能指针，调用后不再由原处管理。
+ * 返回：无返回值。
+ */
 void RecordingController::Start(std::unique_ptr<RecordingJob> job) {
     if (job_ || worker_.joinable()) throw std::logic_error("Recording task is still active");
     if (!job) throw std::invalid_argument("Missing recording job");
@@ -16,7 +24,13 @@ void RecordingController::Start(std::unique_ptr<RecordingJob> job) {
     try {
         // 新线程借用shared，分别调用ListAudioDevices、ProbeMediaFile或RunAudioCapture。
         // 这些调用完成后写结果；Job仍由控制器持有，异常不能逃出线程入口导致进程终止。
-        worker_ = std::thread([shared] {
+        worker_ = std::thread(
+        /**
+         * 功能：执行音频采集并记录结果。
+         * 参数：无；外部状态由捕获列表提供。
+         * 返回：无返回值。
+         */
+        [shared] {
             try {
                 if (shared->kind == TaskKind::EnumerateDevices) {
                     shared->devices = ListAudioDevices();
@@ -32,8 +46,12 @@ void RecordingController::Start(std::unique_ptr<RecordingJob> job) {
         });
     } catch (...) { job_.reset(); throw; }
 }
-// 窗口的Poll调用这里时不能久等，因此WaitForSingleObject的等待时间设为0。
-// 仅在线程句柄表示真实退出后join；join建立同步后，窗口才能读取worker写的普通结果。
+
+/**
+ * 功能：零等待检查工作线程，确认退出后再回收。
+ * 参数：无。
+ * 返回：没有线程或本次已回收线程时为true；线程未退出时为false。
+ */
 bool RecordingController::TryJoin() {
     if (!worker_.joinable()) return true;
     DWORD status = WaitForSingleObject(worker_.native_handle(), 0);
@@ -42,13 +60,22 @@ bool RecordingController::TryJoin() {
     worker_.join(); // 确认退出后join建立同步，调用者才能读取普通result。
     return true;
 }
-// Poll消费完结果后调用这里释放Job；只要线程仍需join，就不能删掉它可能使用的任务。
+
+/**
+ * 功能：清除已回收线程对应的任务。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void RecordingController::ClearFinished() {
     if (worker_.joinable()) throw std::logic_error("Cannot discard an unjoined task");
     job_.reset();
 }
-// wmain和析构用这里处理最终退出：先写取消请求，再等worker返回，最后归还Job。
-// join可能真实等待驱动操作结束；不能提前释放任务，也不能detach后冒充已经安全退出。
+
+/**
+ * 功能：请求停止并等待线程真正退出，完成退出兜底。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void RecordingController::Shutdown() {
     if (job_) job_->cancel.store(true);
     if (worker_.joinable()) worker_.join();

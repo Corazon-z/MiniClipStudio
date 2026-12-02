@@ -1,11 +1,12 @@
-﻿// 这里实现已有录音和--convert使用的WAV保存链路。RunAudioCapture把解码帧交给Push，
-// 本模块用libswresample转换规格，libavcodec生成PCM_S16LE包，再由libavformat封装并完成文件收尾。
-// PCM编码是把样本按目标字节格式组织起来，不像S03的AAC那样压缩；S04播放则直接输出PCM，不写WAV。
-// 写入器拥有输出/编码器/swr，输入帧只是借用，AVStream随输出上下文一起释放。
+﻿// 用途：将解码音频统一为48kHz、S16、双声道，保存为WAV。
 #include "WavWriter.h"
 namespace miniclip {
-// AudioRecorder创建会话时先检查目标路径，生成同目录临时名，但还不获取FFmpeg资源。
-// 后续Open才实际写文件，Finish成功才改为最终名，避免把未完成录音显示成成品。
+
+/**
+ * 功能：独占创建WAV草稿，记录目标路径。
+ * 参数：destination — 新输出文件的路径；不得覆盖已有文件。
+ * 返回：无（构造函数）。
+ */
 WavWriter::WavWriter(const std::wstring& destination) : destination_(destination) {
         if (destination.empty()) throw std::runtime_error("Empty output path");
         // 先写同目录临时文件；仅当收尾成功才改为用户目标名，避免半成品显示为成功文件。
@@ -13,8 +14,11 @@ WavWriter::WavWriter(const std::wstring& destination) : destination_(destination
 			+ L"-" + std::to_wstring(GetTickCount64());    // 毫秒计数降低名称碰撞概率，但不提供严格独占创建保证
     }
 
-// 录音或转换离开作用域时归还swr、源布局、编码器、IO和容器，异常返回也走这里。
-// 未发布的临时文件会被清理，但析构不补做Finish，也不能据此宣布保存成功。
+/**
+ * 功能：释放音频和文件资源，删除尚未完成的草稿。
+ * 参数：无。
+ * 返回：无（析构函数）。
+ */
 WavWriter::~WavWriter() {
 		swr_free(&resampler_);
 		av_channel_layout_uninit(&inputLayout_);
@@ -31,8 +35,11 @@ WavWriter::~WavWriter() {
             std::fprintf(stderr, "Partial file cleanup error: %lu\n", GetLastError());
     }
 
-// RunAudioCapture在处理首个音频包前调用Open，先创建WAV容器与PCM_S16LE编码器，
-// 再建输出流、复制编码参数、打开临时文件并写header。只有全部成功才允许Push，不能重复尝试打开。
+/**
+ * 功能：创建WAV容器、PCM编码器和输出流，写入文件头。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void WavWriter::Open() {
     if (openAttempted_) throw std::logic_error("WavWriter::Open called twice");
     openAttempted_ = true;
@@ -65,8 +72,11 @@ void WavWriter::Open() {
         opened_ = true;
     }
 
-// AudioRecorder每收到一个解码帧就调用Push。首帧带来真实采样率/格式/布局，
-// 因此这时才配置swr；之后核对规格未变，再交Convert转换和写入，不能拿目标格式猜源数据。
+/**
+ * 功能：接收解码音频帧，转换为目标PCM后写入WAV。
+ * 参数：input — 借用的原始音视频帧，本函数不接管所有权。
+ * 返回：无返回值。
+ */
 void WavWriter::Push(const AVFrame* input) {
     if (!opened_ || finishing_) throw std::logic_error("WavWriter::Push outside recording");
     if (!input) throw std::invalid_argument("WavWriter::Push requires an audio frame");
@@ -94,8 +104,11 @@ void WavWriter::Push(const AVFrame* input) {
         Convert(input);
     }
 
-// AudioRecorder先排完输入解码器，再调用Finish取出swr延迟样本，Send空帧排完编码器，
-// 随后写trailer并关闭IO，最后用MoveFileExW不覆盖发布。任一步失败都留给上层报告，不能报保存成功。
+/**
+ * 功能：排空音频转换和编码，完成WAV并发布文件。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void WavWriter::Finish() {
     if (!opened_ || finishing_) throw std::logic_error("WavWriter::Finish outside recording");
     finishing_ = true;
@@ -113,11 +126,18 @@ void WavWriter::Finish() {
         published_ = true;
     }
 
-// 返回已提交编码的每声道有效样本数，供AudioRecorder换算时长；这里数的不是字节或缓冲容量。
+/**
+ * 功能：读取已写入的音频帧数（同一时刻包含所有声道）。
+ * 参数：无。
+ * 返回：已写音频帧数；乘以声道数才是所有声道的样本总数。
+ */
 int64_t WavWriter::Samples() const { return samples_; }
 
-// Push和Finish通过Convert执行重采样：用swr_get_delay估算目标容量，准备输出帧后调用swr_convert，
-// 只把真实产生的样本送给Send，并以累计样本数设置PTS。空输入时继续取尾部，返回0表示本轮没有剩余样本。
+/**
+ * 功能：将输入音频转换为48kHz、S16、双声道PCM。
+ * 参数：input — 借用的原始音视频帧，本函数不接管所有权。
+ * 返回：本次重采样实际产出的音频帧数。
+ */
 int WavWriter::Convert(const AVFrame* input) {
         // 容量向上舍入：(内部延迟+输入样本)×目标采样率/输入采样率。容量不是实际有效数据量。
         int64_t capacity = av_rescale_rnd(swr_get_delay(resampler_, inputRate_)
@@ -147,8 +167,11 @@ int WavWriter::Convert(const AVFrame* input) {
 		return produced;
     }
 
-// Send交帧后调用Receive，把avcodec_receive_packet返回的包全部取走；每包先换成输出流时间单位，
-// 再交av_interleaved_write_frame写WAV。EAGAIN表示本轮暂时没有包，EOF表示编码结束。
+/**
+ * 功能：取尽PCM编码包，写入WAV并更新已写音频帧数。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void WavWriter::Receive() {
         Packet packet = NewPacket();
         for (;;) {
@@ -164,8 +187,11 @@ void WavWriter::Receive() {
         }
     }
 
-// Convert用Send向编码器交样本，Finish交空帧通知结束。若send_frame返回EAGAIN，
-// 先由Receive取出结果腾空间，再重送同一帧，最后接收全部可用包，不能直接跳过未接收的输入。
+/**
+ * 功能：向PCM编码器送帧，并取出可用包。
+ * 参数：frame — 借用的音视频帧；Send/SendEncoded传空帧表示输入结束。
+ * 返回：无返回值。
+ */
 void WavWriter::Send(const AVFrame* frame) {
         int ret = avcodec_send_frame(encoder_, frame);
         if (ret == AVERROR(EAGAIN)) { Receive(); ret = avcodec_send_frame(encoder_, frame); }

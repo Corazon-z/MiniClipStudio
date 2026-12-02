@@ -1,7 +1,4 @@
-// S02在这里完成“视频里取首帧”的实际工作，入口是--video-frame命令调用的ExportFirstVideoFrame。
-// 它用libavformat逐包读取，再用libavcodec解码；第一张画面交EncodePng，后面的继续检查和计数。
-// EncodePng先借助libswscale转换颜色，再用PNG编码器压成图片；PendingPng等整段读成功后才发布文件。
-// 编解码器、转换器、帧包和临时文件各自负责释放，不依赖窗口存在；这里没有实时显示或播放时钟。
+// 用途：导出视频首帧PNG，并顺序解码统计完整帧数。
 #define NOMINMAX
 #include "VideoFrameExport.h"
 #include "../ffmpeg/FfmpegSupport.h"
@@ -14,21 +11,40 @@ extern "C" {
 namespace miniclip {
 namespace {
 struct CodecDelete {
-    // 管理PNG编码器的智能指针会调用它，用avcodec_free_context归还资源，而不是直接delete。
+
+    /**
+     * 功能：按资源类型调用对应释放函数，供智能指针自动清理。
+     * 参数：p — 需要释放的FFmpeg资源指针，释放责任由该删除器承担。
+     * 返回：无返回值。
+     */
     void operator()(AVCodecContext* p) const { avcodec_free_context(&p); }
 };
 struct ScaleDelete {
-    // ConvertToRgb的智能指针通过sws_freeContext释放像素转换器，异常退出时也会执行。
+
+    /**
+     * 功能：按资源类型调用对应释放函数，供智能指针自动清理。
+     * 参数：p — 需要释放的FFmpeg资源指针，释放责任由该删除器承担。
+     * 返回：无返回值。
+     */
     void operator()(SwsContext* p) const { sws_freeContext(p); }
 };
 using Codec = std::unique_ptr<AVCodecContext, CodecDelete>;
 using Scale = std::unique_ptr<SwsContext, ScaleDelete>;
 
-// 导出入口和解码循环在安全检查点调用它；发现原子停止标志后抛出取消异常，进入自动清理路径。
+/**
+ * 功能：检查视频导出的取消标志。
+ * 参数：cancel — 借用的取消标志；为true时取消；空指针表示不监听。
+ * 返回：无返回值。
+ */
 void CheckCancelled(const std::atomic<bool>* cancel) {
     if (cancel && cancel->load()) throw VideoExportCancelled();
 }
-// libavformat读取文件时用这个回调询问是否中断；它只读停止标志，不抛异常，也不能强杀任意底层操作。
+
+/**
+ * 功能：向FFmpeg报告视频导出是否应取消。
+ * 参数：opaque — 登记回调时附带的借用上下文指针；回调不能释放它。
+ * 返回：非0表示应中断输入，0表示继续。
+ */
 int InterruptVideo(void* opaque) {
     const auto* cancel = static_cast<const std::atomic<bool>*>(opaque);
     return cancel && cancel->load();
@@ -37,7 +53,12 @@ int InterruptVideo(void* opaque) {
 // ExportFirstVideoFrame用这个对象保管临时PNG，EncodePng只往里面写；整段成功后才改为最终文件名。
 class PendingPng {
 public:
-    // 生成临时名称并用CREATE_NEW新建文件；名称已经存在就失败，不覆盖别人的文件。
+
+    /**
+     * 功能：独占创建PNG草稿，防止覆盖已有文件。
+     * 参数：destination — 新输出文件的路径；不得覆盖已有文件。
+     * 返回：无（构造函数）。
+     */
     explicit PendingPng(const std::wstring& destination) : destination_(destination) {
         static std::atomic<unsigned long long> sequence{0};
         temporary_ = destination + L".part-" + std::to_wstring(GetCurrentProcessId()) + L"-"
@@ -46,24 +67,49 @@ public:
             FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle_ == INVALID_HANDLE_VALUE) throw std::runtime_error("Create temporary PNG failed");
     }
-    // 离开作用域时关闭句柄；图片还没正式发布就删除自己的临时文件，清理失败只记诊断，不再抛异常。
+
+    /**
+     * 功能：关闭文件，删除尚未发布的PNG草稿。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~PendingPng() {
         if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
         if (!published_ && !DeleteFileW(temporary_.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
             std::fprintf(stderr, "PNG temporary cleanup failed: %lu\n", GetLastError());
     }
-    // 临时文件只能由一个对象管理，禁止复制后重复关闭句柄或删除同一文件。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     PendingPng(const PendingPng&) = delete;
-    // 赋值同样不能复制文件句柄和清理责任。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     PendingPng& operator=(const PendingPng&) = delete;
-    // EncodePng取到编码包后调用它，用WriteFile写入图片字节；实际写入不足请求数量也按失败处理。
+
+    /**
+     * 功能：把PNG编码包的字节写入草稿文件。
+     * 参数：packet — 本次借用的编码包，不转移包对象所有权。
+     * 返回：无返回值。
+     */
     void Write(const AVPacket* packet) {
         DWORD written = 0;
         if (packet->size <= 0 || !WriteFile(handle_, packet->data, static_cast<DWORD>(packet->size), &written, nullptr)
             || written != static_cast<DWORD>(packet->size))
             throw std::runtime_error("Write PNG packet failed");
     }
-    // ExportFirstVideoFrame确认整段解码成功后调用它，先刷新并关闭临时文件，再以不覆盖方式改成最终名称。
+
+    /**
+     * 功能：将已完成的草稿改为目标文件名，拒绝覆盖已有文件。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void Publish() {
         if (!FlushFileBuffers(handle_)) throw std::runtime_error("Flush PNG failed");
         if (!CloseHandle(handle_)) throw std::runtime_error("Close PNG failed");
@@ -78,8 +124,11 @@ private:
     bool published_ = false;
 };
 
-// 每张解码画面都会先经过这项检查：尺寸、像素存法必须在支持范围内，且不能有解码损伤。
-// 当前只处理列出的8位SDR格式；HDR需要额外的色调映射，不能悄悄当普通图片保存。
+/**
+ * 功能：检查待导出画面的尺寸、格式和解码状态。
+ * 参数：frame — 借用的原始音视频帧，本函数不接管所有权。
+ * 返回：无返回值。
+ */
 void ValidatePicture(const AVFrame* frame) {
     if (frame->width <= 0 || frame->height <= 0 || frame->width > 16384 || frame->height > 16384
         || int64_t{frame->width} * frame->height > 64000000)
@@ -94,8 +143,11 @@ void ValidatePicture(const AVFrame* frame) {
     if (frame->decode_error_flags) throw std::runtime_error("Decoder reported damaged picture");
 }
 
-// ConvertToRgb根据画面声明的AVColorSpace选择swscale颜色矩阵，也就是YUV换算RGB时采用哪组系数。
-// 没声明就用库默认，遇到不支持的矩阵则报错；这还不是完整的色彩管理系统。
+/**
+ * 功能：把视频色彩空间映射为swscale转换矩阵。
+ * 参数：space — 源画面的色彩空间。
+ * 返回：swscale颜色矩阵编号。
+ */
 int ColorMatrix(AVColorSpace space) {
     switch (space) {
     case AVCOL_SPC_BT709: return SWS_CS_ITU709;
@@ -108,9 +160,11 @@ int ColorMatrix(AVColorSpace space) {
     }
 }
 
-// EncodePng用它把首帧变成RGB24，也就是按红、绿、蓝三个字节保存每个像素的画面。
-// 先为新帧分配存储，再配置sws_getContext和颜色矩阵/范围，最后由sws_scale执行转换并检查输出行数。
-// 读取每个平面时使用真实linesize，即相邻两行的地址间隔，不假定行尾没有补齐字节。
+/**
+ * 功能：把源图像转换为自有RGB24帧，用于PNG编码。
+ * 参数：source — 借用的源图像帧，本函数不接管其所有权。
+ * 返回：独占RGB24像素的Frame智能指针。
+ */
 Frame ConvertToRgb(const AVFrame* source) {
     Frame rgb = NewFrame();
     rgb->format = AV_PIX_FMT_RGB24;
@@ -132,9 +186,12 @@ Frame ConvertToRgb(const AVFrame* source) {
     return rgb;
 }
 
-// 首张解码画面由它保存成真正的PNG，而不是把原始颜色数据换个后缀。
-// 它先调用ConvertToRgb，再打开libavcodec的PNG编码器，通过send_frame/receive_packet送画面、取图片字节。
-// 最后发送空帧通知编码器结束，确认只得到一个完整PNG包；包内容写入借用的PendingPng，发布留给外层。
+/**
+ * 功能：把RGB图像编码为PNG，并写入输出草稿。
+ * 参数：source — 借用的源图像帧，本函数不接管其所有权。
+ * 参数：output — 接收PNG编码数据的草稿会话。
+ * 返回：无返回值。
+ */
 void EncodePng(const AVFrame* source, PendingPng& output) {
     Frame rgb = ConvertToRgb(source);
     const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_PNG);
@@ -149,7 +206,13 @@ void EncodePng(const AVFrame* source, PendingPng& output) {
     Packet packet = NewPacket();
     int packets = 0;
     // 编码器一次可能暂时无包可取，因此循环receive_packet到EAGAIN或EOF；每个包写入后解除引用以便复用。
-    auto receive = [&]() {
+    auto receive =
+    /**
+     * 功能：取尽当前编码包，换算时间后写入输出。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：AVERROR(EAGAIN)或AVERROR_EOF等接收状态；其他失败抛异常。
+     */
+    [&]() {
         for (;;) {
             int ret = avcodec_receive_packet(encoder.get(), packet.get());
             if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return ret;
@@ -169,9 +232,13 @@ void EncodePng(const AVFrame* source, PendingPng& output) {
 }
 } // namespace
 
-// --video-frame命令从这里进入S02。先检查输入和新PNG路径，再打开文件，挑第一条不是封面的真实视频轨。
-// 逐包解码时首帧交EncodePng，其余画面继续校验和计数；文件结束后取完延迟画面，最后才Publish正式图片。
-// 当前线程拥有输入、解码器、帧包及临时输出，任何一步失败或取消都会沿作用域清理，不能提前报告成功。
+/**
+ * 功能：保存视频第一帧PNG，并继续顺序解码统计总帧数。
+ * 参数：inputFile — 本地输入文件路径（Windows宽字符串）。
+ * 参数：outputPng — 输出路径或输出前缀；成品文件不得覆盖已有文件。
+ * 参数：cancel — 借用的取消标志；为true时取消；空指针表示不监听。
+ * 返回：首帧尺寸、时间、轨道号及完整解码帧数。
+ */
 VideoFrameExportResult ExportFirstVideoFrame(const std::wstring& inputFile,
     const std::wstring& outputPng, const std::atomic<bool>* cancel) {
     CheckCancelled(cancel);
@@ -214,7 +281,13 @@ VideoFrameExportResult ExportFirstVideoFrame(const std::wstring& inputFile,
     Frame frame = NewFrame();
     Packet packet = NewPacket();
     // 每次送包后调用这个接收函数，取完当前可用画面；首帧经EncodePng写临时图片，后续继续校验画面、检查尺寸并计数。
-    auto receive = [&]() {
+    auto receive =
+    /**
+     * 功能：取尽当前可用的解码帧，交给后续处理。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：AVERROR(EAGAIN)或AVERROR_EOF等接收状态；其他失败抛异常。
+     */
+    [&]() {
         for (;;) {
             CheckCancelled(cancel);
             int status = avcodec_receive_frame(input.decoder, frame.get());
@@ -235,7 +308,13 @@ VideoFrameExportResult ExportFirstVideoFrame(const std::wstring& inputFile,
         }
     };
     // avcodec_send_packet若返回EAGAIN，就先receive取走现成画面再重送同一包，不能把尚未接收的输入丢掉。
-    auto send = [&](const AVPacket* value) {
+    auto send =
+    /**
+     * 功能：送入编码包；先接收已有结果，再处理需要重送的情况。
+     * 参数：value — 借用的编码包，只在本次处理期间有效。
+     * 返回：AVERROR(EAGAIN)或AVERROR_EOF等接收状态；其他失败抛异常。
+     */
+    [&](const AVPacket* value) {
         int status = avcodec_send_packet(input.decoder, value);
         if (status == AVERROR(EAGAIN)) { receive(); status = avcodec_send_packet(input.decoder, value); }
         Check(status, "Send video packet");

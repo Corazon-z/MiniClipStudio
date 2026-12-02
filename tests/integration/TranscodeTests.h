@@ -1,13 +1,27 @@
-﻿// 这个测试模块检查S03是否真的生成了内容和时间都正确的MP4文件。
-// MakeTranscodeFixture准备标准输入，InspectTranscode重开输出核对，TestTranscodeCancellation检查停止后没有假成品。
+﻿// 用途：生成已知素材，重解转码结果并检查取消行为。
 #pragma once
 #include <string>
-// 为S03生成一条原始视频和两条PCM音轨，声音频率、画面亮度和时间都预先确定。
-// audioOffset用来测试音轨延迟，benchmark选择更大的重复计时素材。
+
+/**
+ * 功能：生成已知亮度与音频频率的转码测试素材。
+ * 参数：path — 新测试素材的输出路径，不应已存在。
+ * 参数：audioOffset — 是否为测试音轨增加已知时间偏移。
+ * 参数：benchmark — 是否生成更大的性能实验素材。
+ * 返回：无返回值。
+ */
 void MakeTranscodeFixture(const std::wstring& path, bool audioOffset = false, bool benchmark = false);
-// S03完成导出后重新打开成品，检查每条轨道的DTS、包末尾时间以及真正解码出来的画面。
-// 结果打印为JSON，供Python核对帧数和首尾亮度，避免只相信导出器自己的报告。
+
+/**
+ * 功能：重新读取导出文件，打印帧数、内容及时间的JSON检查结果。
+ * 参数：path — 本地输入文件路径（Windows宽字符串）。
+ * 返回：无返回值。
+ */
 void InspectTranscode(const std::wstring& path);
-// 分别在导出开始前和已产出画面后请求取消，检查ExportMp4是否报告专用取消异常。
-// 两次取消都必须保持目标文件不存在，防止把半成品当成导出成功。
+
+/**
+ * 功能：检查预取消及处理中取消，不应发布半成品。
+ * 参数：input — 本地输入文件路径（Windows宽字符串）。
+ * 参数：output — 新输出文件的路径；不得覆盖已有文件。
+ * 返回：无返回值。
+ */
 void TestTranscodeCancellation(const std::wstring& input, const std::wstring& output);

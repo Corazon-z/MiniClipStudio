@@ -1,5 +1,4 @@
-// 这个文件实现S04的--play命令。RunAudioCommands把播放参数交给这里后，
-// 仍使用与窗口相同的AudioPlayer处理声音，只增加控制台按键、Ctrl+C和进度显示。
+// 用途：解析音频播放命令，处理暂停、音量和停止。
 #include "PlaybackCommands.h"
 #include "../../src/playback/AudioPlayer.h"
 #include <Windows.h>
@@ -11,26 +10,44 @@
 namespace miniclip {
 namespace {
 std::atomic<bool> interrupted{false};
-// Windows在Ctrl+C/Break事件到来时调用这里，只写原子标志；RunPlaybackCommand的正常循环随后调用Stop。
-// 系统回调不直接等待线程或释放设备，避免与播放线程同时操作它的资源。
+
+/**
+ * 功能：接收控制台中断，通知播放任务停止。
+ * 参数：event — Windows控制台事件类型。
+ * 返回：TRUE表示已接管该事件，否则FALSE。
+ */
 BOOL WINAPI PlaybackConsoleHandler(DWORD event) {
     if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
     interrupted.store(true); return TRUE;
 }
 // 注册资源由本次CLI调用拥有；正常返回或异常展开都会移除回调。
 struct ConsoleHandler {
-    // RunPlaybackCommand开始播放前创建这个对象，清掉上次请求，再注册本次Ctrl+C/Break回调。
+
+    /**
+     * 功能：登记命令行播放的控制台处理器。
+     * 参数：无。
+     * 返回：无（构造函数）。
+     */
     ConsoleHandler() {
         interrupted.store(false);
         if (!SetConsoleCtrlHandler(PlaybackConsoleHandler, TRUE)) throw std::runtime_error("Register playback Ctrl+C handler failed");
     }
-    // 命令正常结束或异常返回时注销回调，让后续任务不再收到本次播放的停止请求。
+
+    /**
+     * 功能：撤销播放控制台处理器。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~ConsoleHandler() { SetConsoleCtrlHandler(PlaybackConsoleHandler, FALSE); }
 };
 }
-// RunAudioCommands识别--play后进入这里，读取文件和音量，调用SetVolume/Start启动S04播放。
-// 当前CLI线程继续查看P/Q和停止标志，把意图交给AudioPlayer；媒体与设备处理仍在它的后台线程中。
-// 每轮TryJoin都不长等，确认线程真正退出后再报告自然完成、主动停止或失败。
+
+/**
+ * 功能：按命令行选项播放音频，处理暂停、停止及状态输出。
+ * 参数：argc — 启动参数个数，包含程序名。
+ * 参数：argv — 启动参数数组，Windows宽字符串。
+ * 返回：0表示完成，3表示停止，2表示用法不正确；失败向外抛异常。
+ */
 int RunPlaybackCommand(int argc, wchar_t** argv) {
     if (argc != 3 && argc != 5) {
         std::puts("Usage: --play INPUT [--volume 0..100]  (P: pause/resume, Q: stop, Ctrl+C: stop)"); return 2;

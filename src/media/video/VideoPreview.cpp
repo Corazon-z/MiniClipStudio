@@ -1,6 +1,4 @@
-// S05的视频生产线程从这里读取画面。libavcodec按源时间戳解码，libswscale转换成Win32可显示的BGRA。
-// seek先从关键帧前置解码，保留覆盖目标时刻的画面，不把VFR素材强制改成固定帧率。
-// 回调拿到的是自有像素值和代次；这里不访问窗口，调度线程再按音频时钟决定何时显示。
+// 用途：按目标时间解码视频，并转换成自有BGRA预览画面。
 #define NOMINMAX
 #include "VideoPreview.h"
 #include "../ffmpeg/PreviewInput.h"
@@ -14,12 +12,21 @@ namespace {
 constexpr AVRational Microseconds{1, AV_TIME_BASE};
 
 struct ScaleDelete {
-    // swscale缓存由当前解码线程拥有，正常或异常离开都会交给库释放。
+
+    /**
+     * 功能：按资源类型调用对应释放函数，供智能指针自动清理。
+     * 参数：context — 待释放的swscale上下文。
+     * 返回：无返回值。
+     */
     void operator()(SwsContext* context) const { sws_freeContext(context); }
 };
 using Scale = std::unique_ptr<SwsContext, ScaleDelete>;
 
-// 每张帧都检查当前能解释的格式和尺寸；HDR必须另做色调映射，不能悄悄按普通SDR显示。
+/**
+ * 功能：检查预览画面是否属于支持的尺寸和像素范围。
+ * 参数：frame — 借用的原始音视频帧，本函数不接管所有权。
+ * 返回：无返回值。
+ */
 void ValidatePreviewPicture(const AVFrame* frame) {
     if (frame->width <= 0 || frame->height <= 0 || frame->width > 4096 || frame->height > 4096 ||
         int64_t{frame->width} * frame->height > 16000000)
@@ -34,7 +41,11 @@ void ValidatePreviewPicture(const AVFrame* frame) {
     if (frame->decode_error_flags) throw std::runtime_error("Decoder reported a damaged preview picture");
 }
 
-// 沿用S02的颜色矩阵选择；未声明时用swscale默认，不声称已经实现完整色彩管理。
+/**
+ * 功能：为预览像素转换选择swscale色彩矩阵。
+ * 参数：colorspace — 源画面的色彩空间。
+ * 返回：swscale颜色矩阵编号。
+ */
 int PreviewColorMatrix(AVColorSpace colorspace) {
     switch (colorspace) {
     case AVCOL_SPC_BT709: return SWS_CS_ITU709;
@@ -47,7 +58,12 @@ int PreviewColorMatrix(AVColorSpace colorspace) {
     }
 }
 
-// 时间戳换算后仍要检查范围，旧关键帧可能位于公共原点之前，不能用无符号数计算这些时间。
+/**
+ * 功能：对两个时间值做加法，并检查有符号溢出。
+ * 参数：left — 左操作数，和right使用相同时间单位。
+ * 参数：right — 右操作数，和left使用相同时间单位。
+ * 返回：换算或相加后的时间值；范围非法时抛异常。
+ */
 int64_t AddTime(int64_t left, int64_t right) {
     if ((right > 0 && left > (std::numeric_limits<int64_t>::max)() - right) ||
         (right < 0 && left < (std::numeric_limits<int64_t>::min)() - right))
@@ -55,7 +71,13 @@ int64_t AddTime(int64_t left, int64_t right) {
     return left + right;
 }
 
-// 尾帧没有下一帧可相减，优先用解码帧携带的duration，再用流帧率估计；未知不伪装成0秒。
+/**
+ * 功能：按帧、轨道或解码器信息确定画面持续时间。
+ * 参数：frame — 借用的原始音视频帧，本函数不接管所有权。
+ * 参数：stream — 借用的轨道，用于读取参数或时间基。
+ * 参数：decoder — 借用的解码器上下文，用于读取帧率等参数。
+ * 返回：估计的正画面时长，微秒。
+ */
 int64_t FinalDuration(const AVFrame* frame, const AVStream* stream, const AVCodecContext* decoder) {
     if (frame->duration > 0) {
         const int64_t duration = av_rescale_q(frame->duration, stream->time_base, Microseconds);
@@ -70,7 +92,15 @@ int64_t FinalDuration(const AVFrame* frame, const AVStream* stream, const AVCode
     return duration;
 }
 
-// 只有会交付的帧才做颜色转换，seek前置解码的旧帧无需分配BGRA。行地址按实际linesize读取。
+/**
+ * 功能：把解码帧转换为自有BGRA画面，并附上时间和代次。
+ * 参数：frame — 借用的原始音视频帧，本函数不接管所有权。
+ * 参数：scale — 输入/输出参数：可复用的像素转换上下文智能指针。
+ * 参数：ptsUs — 画面显示时间，微秒。
+ * 参数：durationUs — 画面持续时间，微秒。
+ * 参数：generation — 画面所属的播放请求代次。
+ * 返回：拥有BGRA像素副本的画面，含时间和请求代次。
+ */
 PreviewPicture ConvertPreviewPicture(const AVFrame* frame, Scale& scale, int64_t ptsUs, int64_t durationUs,
     uint64_t generation) {
     const AVPixelFormat format = static_cast<AVPixelFormat>(frame->format);
@@ -94,8 +124,15 @@ PreviewPicture ConvertPreviewPicture(const AVFrame* frame, Scale& scale, int64_t
 }
 }
 
-// 每代都从独立输入开始，避免旧seek留下的参考帧或EOF状态进入下一代。
-// 持有前一帧等下一PTS，便可确定它覆盖的时间区间；只有区间还没结束于目标之前的帧才交给会话。
+/**
+ * 功能：从目标附近关键帧开始解码，交付目标之后的预览画面。
+ * 参数：source — 自有预览源信息，包含所选轨道和共同时间原点。
+ * 参数：targetUs — 相对媒体起点的目标位置，微秒。
+ * 参数：control — 借用停止标志和代次号的读取控制信息，不能比会话活得更久。
+ * 参数：consume — 同步接收自有PCM块或画面的回调；抛异常可终止处理。
+ * 返回：解码末尾位置等结果；停止或旧代取消时抛PreviewInterrupted。
+ * 注意：同步在调用线程执行耗时工作；GUI应交给后台会话调用。
+ */
 PreviewDecodeResult DecodePreviewVideo(const PreviewSource& source, int64_t targetUs,
     PreviewReadControl control, const std::function<void(PreviewPicture)>& consume) {
     control.Check();
@@ -119,7 +156,14 @@ PreviewDecodeResult DecodePreviewVideo(const PreviewSource& source, int64_t targ
     int64_t lastSourcePts = AV_NOPTS_VALUE;
 
     // 前一帧的区间在target处尚未结束，就保留它作为seek首图；后面的帧照源PTS顺序交付。
-    auto deliver = [&](int64_t durationUs, bool finalFrame = false) {
+    auto deliver =
+    /**
+     * 功能：补足画面时长，交付保存的上一张画面。
+     * 参数：durationUs — 上一张画面的持续时间，微秒。
+     * 参数：finalFrame — 是否为最后一张画面。
+     * 返回：无返回值。
+     */
+    [&](int64_t durationUs, bool finalFrame = false) {
         control.Check();
         if (durationUs <= 0) throw std::runtime_error("Non-positive preview picture duration");
         const int64_t endUs = AddTime(pendingPts, durationUs);
@@ -133,7 +177,13 @@ PreviewDecodeResult DecodePreviewVideo(const PreviewSource& source, int64_t targ
     };
 
     // 一包可能解出多帧；实际PTS决定显示顺序，不能把包DTS或frameIndex/fps当成画面的播放时刻。
-    auto receive = [&]() {
+    auto receive =
+    /**
+     * 功能：取尽当前可用的解码帧，交给后续处理。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：AVERROR(EAGAIN)或AVERROR_EOF等接收状态；其他失败抛异常。
+     */
+    [&]() {
         for (;;) {
             control.Check();
             const int code = avcodec_receive_frame(input.Decoder(), decoded.get());
@@ -164,7 +214,13 @@ PreviewDecodeResult DecodePreviewVideo(const PreviewSource& source, int64_t targ
     };
 
     // 解码器暂时不接收包时先取结果再重送；空包代表结束，返回值用于确认尾部真的排到EOF。
-    auto send = [&](const AVPacket* value) {
+    auto send =
+    /**
+     * 功能：送入编码包；先接收已有结果，再处理需要重送的情况。
+     * 参数：value — 借用的编码包，只在本次处理期间有效。
+     * 返回：AVERROR(EAGAIN)或AVERROR_EOF等接收状态；其他失败抛异常。
+     */
+    [&](const AVPacket* value) {
         control.Check();
         int code = avcodec_send_packet(input.Decoder(), value);
         if (code == AVERROR(EAGAIN)) { receive(); code = avcodec_send_packet(input.Decoder(), value); }

@@ -1,5 +1,4 @@
-// 摄像头和麦克风放在同一个dshow输入图中，用共同采集时间而不是S05播放时钟对齐。
-// 录制复用TranscodeTrack/Mp4Output；预览只保留最新图，不因GUI绘制速度无限积压画面。
+// 用途：采集摄像头或屏幕区域，复用解码、预览及MP4录制流程。
 #define NOMINMAX
 #include "CameraCapture.h"
 #include "../../media/encode/TranscodeTrack.h"
@@ -16,7 +15,12 @@ struct ReadControl {
     const std::atomic<bool>& stop;
     Clock::time_point deadline = Clock::now() + std::chrono::seconds(10);
     Clock::time_point limit = Clock::time_point::max();
-    // 回调只读本工作线程的期限与外部原子请求；不能强杀不响应中断的驱动。
+
+    /**
+     * 功能：供FFmpeg查询停止、取消或超时请求；不直接释放资源。
+     * 参数：data — 注册中断回调时附带的借用上下文。
+     * 返回：非0表示应中断输入，0表示继续。
+     */
     static int Interrupt(void* data) {
         const auto& self = *static_cast<ReadControl*>(data);
         const auto now = Clock::now();
@@ -25,9 +29,21 @@ struct ReadControl {
 };
 struct PreviewConverter {
     SwsContext* scale = nullptr;
-    // swscale缓冲属于当前调用，异常和停止时都归还。
+
+    /**
+     * 功能：释放用于预览像素转换的swscale上下文。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~PreviewConverter() { sws_freeContext(scale); }
-    // 将借用的源Frame复制为自有BGRA；按真实跨度/颜色矩阵读取，不保存源指针。
+
+    /**
+     * 功能：把采集帧复制转换为自有BGRA预览画面。
+     * 参数：frame — 借用的原始音视频帧，本函数不接管所有权。
+     * 参数：timeBase — 时间基，表示时间戳每一格对应多少秒。
+     * 参数：origin — 当前采集共同起点，微秒。
+     * 返回：含BGRA像素和相对时间戳的PreviewPicture。
+     */
     PreviewPicture Convert(const AVFrame* frame, AVRational timeBase, int64_t origin) {
         if (frame->width <= 0 || frame->height <= 0 || frame->width > 4096 || frame->height > 4096
             || int64_t{frame->width} * frame->height > 16000000 || frame->decode_error_flags)
@@ -68,13 +84,24 @@ struct PreviewConverter {
         return result;
     }
 };
-// 设备标识通常没有冒号/引号；禁止特殊解析字符，避免把名字误解释为额外输入。
+
+/**
+ * 功能：检查设备名，拒绝会改变DirectShow输入含义的字符。
+ * 参数：name — UTF-8设备名，不能含额外输入解析字符。
+ * 返回：通过检查的设备名副本。
+ */
 std::string DeviceToken(const std::string& name) {
     if (name.empty() || name.find_first_of(":\"'\r\n") != std::string::npos)
         throw std::runtime_error("Unsupported/empty DirectShow device identifier");
     return name;
 }
-// 首批两个流的数据包用同一原点；不能各自减自己的第一PTS而抹掉启动偏移。
+
+/**
+ * 功能：将采集包的PTS换算为微秒，并检查有效范围。
+ * 参数：packet — 本次借用的编码包，不转移包对象所有权。
+ * 参数：stream — 借用的轨道，用于读取参数或时间基。
+ * 返回：源PTS表示的微秒时间，尚未减去本次共同原点。
+ */
 int64_t PacketTime(const AVPacket* packet, const AVStream* stream) {
     if (packet->pts == AV_NOPTS_VALUE) throw std::runtime_error("Capture packet has no PTS");
     const int64_t us = av_rescale_q(packet->pts, stream->time_base, AV_TIME_BASE_Q);
@@ -83,8 +110,12 @@ int64_t PacketTime(const AVPacket* packet, const AVStream* stream) {
     if (us < -limit || us > limit) throw std::runtime_error("Capture timestamp out of supported range");
     return us;
 }
-// FFmpeg帧率解析会约分并限制有理数大小。直接传10000000/333333可能被近似，
-// 再向下取整回100ns时少1格，落到驱动能力外。选择目标整数间隔的中点并验证往返结果。
+
+/**
+ * 功能：把摄像头帧间隔转换为驱动可接受的帧率字符串。
+ * 参数：interval — 摄像头帧间隔，单位100纳秒。
+ * 返回：可往返到原帧间隔的分数帧率字符串。
+ */
 std::string CameraRate(int64_t interval) {
     const AVRational rate = av_d2q(10000000.0 / (interval + 0.5), 1001000);
     if (rate.num <= 0 || rate.den <= 0 || int64_t{rate.den} * 10000000 / rate.num != interval)
@@ -92,15 +123,32 @@ std::string CameraRate(int64_t interval) {
     return std::to_string(rate.num) + "/" + std::to_string(rate.den);
 }
 }
-// 阶段顺序刻意写在一个调用里：校验→倒计时→打开/选轨→有限预取共同原点→处理→排空→发布。
+
+/**
+ * 功能：采集摄像头或屏幕区域，生成预览画面并按需录制MP4。
+ * 参数：options — 采集配置，包括来源、输出、帧率及倒计时。
+ * 参数：stop — 共享停止标志；true表示应结束当前工作。
+ * 参数：picture — 可选预览回调，在采集线程同步接收自有BGRA画面。
+ * 参数：onStatus — 可选的同步状态回调，在采集线程执行。
+ * 返回：预览/录制结果，含是否停止、是否保存及媒体统计。
+ * 注意：同步在调用线程执行耗时工作；GUI应交给后台会话调用。
+ * 注意：回调在采集线程执行；停止后仍须排空并完成MP4发布。
+ */
 CameraCaptureResult RunCameraCapture(const CameraCaptureOptions& options, const std::atomic<bool>& stop,
     const std::function<void(PreviewPicture)>& picture, const std::function<void(const std::string&)>& onStatus) {
     CameraCaptureResult result;
     const bool live = options.testInput.empty(), recording = !options.outputFile.empty();
     const bool screen = options.screenRegion.has_value();
+    if (options.streamToLocal && (!screen || recording || options.outputFps > LocalStreamMaxFps))
+        throw std::invalid_argument("本机直播需要手动选区、1—30 fps，且单独开始");
     // gdigrab在物理像素坐标里抓取；只改本worker上下文，结束后恢复，不更改系统DPI设置。
     struct CaptureDpi {
         DPI_AWARENESS_CONTEXT previous = nullptr;
+        /**
+         * 功能：恢复采集线程原来的DPI感知环境。
+         * 参数：无。
+         * 返回：无（析构函数）。
+         */
         ~CaptureDpi() { if (previous) SetThreadDpiAwarenessContext(previous); }
     } dpi;
     if (screen) {
@@ -125,12 +173,30 @@ CameraCaptureResult RunCameraCapture(const CameraCaptureOptions& options, const 
     if (live && !screen && (!options.mode.supported || (options.mode.codec != "rawvideo" && options.mode.codec != "mjpeg" && options.mode.codec != "h264") || options.mode.width <= 0 || options.mode.height <= 0
         || options.mode.width > 4096 || options.mode.height > 4096 || options.mode.frameInterval <= 0))
         throw std::runtime_error("Choose a supported camera mode first");
-    auto status = [&](const std::string& text) { if (onStatus) onStatus(text); };
+    auto status =
+    /**
+     * 功能：转发状态文字，供GUI轮询显示。
+     * 参数：text — 要显示或转发的UTF-8状态文字。
+     * 返回：无返回值。
+     */
+    [&](const std::string& text) { if (onStatus) onStatus(text); };
     for (int remaining = options.countdownSeconds; remaining > 0 && !stop.load(); --remaining) {
         status("Countdown / 倒计时: " + std::to_string(remaining));
         for (int i = 0; i < 20 && !stop.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     if (stop.load()) { result.stopped = true; return result; }
+    WhipVideoPublisher publisher;
+    if (options.streamToLocal) {
+        status("正在连接本机 MediaMTX（127.0.0.1:18889）…");
+        const auto& region = *options.screenRegion;
+        publisher.Open(region.width, region.height, options.outputFps);
+        if (stop.load()) {
+            publisher.Finish();
+            result.stopped = true;
+            result.stream = publisher.Stats();
+            return result;
+        }
+    }
     ReadControl control{stop};
     InputResources input;
     input.format = avformat_alloc_context();
@@ -214,7 +280,13 @@ CameraCaptureResult RunCameraCapture(const CameraCaptureOptions& options, const 
     }
     result.originUs = origin;
     PreviewConverter converter;
-    auto show = [&](const AVFrame* frame) {
+    auto show =
+    /**
+     * 功能：转换并交付当前采集画面，更新预览计数。
+     * 参数：frame — 借用的解码帧，只在回调期间有效。
+     * 返回：无返回值。
+     */
+    [&](const AVFrame* frame) {
         if (picture) picture(converter.Convert(frame, video->time_base, origin));
         ++result.previewFrames;
     };
@@ -239,14 +311,34 @@ CameraCaptureResult RunCameraCapture(const CameraCaptureOptions& options, const 
         Check(avcodec_open2(input.decoder, codec, nullptr), "Open camera decoder");
     }
     auto frame = NewFrame();
-    auto receive = [&] {
+    auto receive =
+    /**
+     * 功能：取尽当前可用的解码帧，交给后续处理。
+     * 参数：无；外部状态由捕获列表提供。
+     * 返回：无返回值。
+     */
+    [&] {
         for (;;) {
             int ret = avcodec_receive_frame(input.decoder, frame.get());
             if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return;
-            Check(ret, "Decode camera preview"); show(frame.get()); av_frame_unref(frame.get());
+            Check(ret, "解码采集画面");
+            if (options.streamToLocal) {
+                const int64_t pts = frame->best_effort_timestamp;
+                if (pts == AV_NOPTS_VALUE) throw std::runtime_error("桌面画面缺少采集时间戳");
+                publisher.Publish(*frame, av_rescale_q(pts, video->time_base, AV_TIME_BASE_Q) - origin);
+            } else {
+                show(frame.get());
+            }
+            av_frame_unref(frame.get());
         }
     };
-    auto process = [&](const AVPacket* packet) {
+    auto process =
+    /**
+     * 功能：送入编码包；先接收已有结果，再处理需要重送的情况。
+     * 参数：packet — 借用的编码包，只在本次处理期间有效。
+     * 返回：无返回值。
+     */
+    [&](const AVPacket* packet) {
         if (packet->stream_index == video->index) {
             if (videoTrack) videoTrack->PushPacket(packet);
             else {
@@ -256,9 +348,10 @@ CameraCaptureResult RunCameraCapture(const CameraCaptureOptions& options, const 
             }
         } else if (audioTrack && packet->stream_index == audio->index) audioTrack->PushPacket(packet);
     };
-    status(recording ? "Recording / 正在预览并录制" : "Previewing / 正在预览（不保存）");
+    if (!options.streamToLocal) status(recording ? "Recording / 正在预览并录制" : "Previewing / 正在预览（不保存）");
     for (const auto& packet : pending) process(packet.get());
     pending.clear();
+    if (options.streamToLocal) status("正在本机直播（无声），点击「打开观看页」或按 Ctrl+Shift+F9 停止");
     const auto started = Clock::now();
     if (live && options.durationSeconds > 0) control.limit = started + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(options.durationSeconds));
     auto lastVideo = started, lastAudio = started;
@@ -277,7 +370,7 @@ CameraCaptureResult RunCameraCapture(const CameraCaptureOptions& options, const 
         process(packet.get()); av_packet_unref(packet.get());
     }
     result.stopped = stop.load();
-    status("Finishing / 正在排空并保存，请勿强制关闭…");
+    status(options.streamToLocal ? "正在结束直播…" : "Finishing / 正在排空并保存，请勿强制关闭…");
     if (recording) {
         videoTrack->Finish(); if (audioTrack) audioTrack->Finish();
         if (!result.media.videoFrames || (audio && !result.media.audioSamples)) throw std::runtime_error("Capture produced no usable video/audio");
@@ -286,6 +379,10 @@ CameraCaptureResult RunCameraCapture(const CameraCaptureOptions& options, const 
         int ret = avcodec_send_packet(input.decoder, nullptr);
         if (ret == AVERROR(EAGAIN)) { receive(); ret = avcodec_send_packet(input.decoder, nullptr); }
         Check(ret, "Drain camera preview"); receive();
+    }
+    if (options.streamToLocal) {
+        publisher.Finish();
+        result.stream = publisher.Stats();
     }
     return result;
 }

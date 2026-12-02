@@ -1,14 +1,16 @@
-// 这里实现S03的MP4文件输出。ExportMp4安排写头、写包、收尾和发布，TranscodeTrack只交已经编码的包，
-// libavformat负责容器组织，而本模块的Write/Seek回调负责将字节写到独占创建的Windows临时文件。
-// 轨道只借用format_/pb；清理时先断开借用，再分别归还容器、AVIO缓冲和文件，未完成的文件不会发布。
+// 用途：写入MP4草稿，完成收尾后安全发布正式文件。
 #define NOMINMAX
 #include "Mp4Output.h"
 #include <cerrno>
 #include <filesystem>
 
 namespace miniclip {
-// ExportMp4创建输出会话时，先用CREATE_NEW独占打开临时文件，再创建MP4上下文和128KiB AVIO缓冲，
-// 最后把Write/Seek接为FFmpeg回调。构造中途失败不会自动调用本对象析构，因此catch必须主动Cleanup。
+
+/**
+ * 功能：独占创建MP4草稿，并连接FFmpeg自定义文件IO。
+ * 参数：destination — 新输出文件的路径；不得覆盖已有文件。
+ * 返回：无（构造函数）。
+ */
 Mp4Output::Mp4Output(const std::wstring& destination) : destination_(destination) {
     static std::atomic<uint64_t> sequence{0};
     temporary_ = destination + L".part-" + std::to_wstring(GetCurrentProcessId()) + L"-"
@@ -28,10 +30,19 @@ Mp4Output::Mp4Output(const std::wstring& destination) : destination_(destination
         format_->flags |= AVFMT_FLAG_CUSTOM_IO;
     } catch (...) { Cleanup(); throw; }
 }
-// ExportMp4结束或异常离开时统一Cleanup；析构只归还资源，不把未完成的临时文件自动改成成品。
+
+/**
+ * 功能：释放文件和封装资源，删除尚未发布的草稿。
+ * 参数：无。
+ * 返回：无（析构函数）。
+ */
 Mp4Output::~Mp4Output() { Cleanup(); }
-// 构造失败和析构共用这条清理路径：先断开format对自定义pb的借用，再分别释放容器和AVIO，
-// 然后关闭句柄，只删除本会话拥有且尚未发布的临时文件。清理失败记诊断，不向析构外抛异常。
+
+/**
+ * 功能：释放已取得的资源；允许部分初始化状态，不向外抛异常。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void Mp4Output::Cleanup() noexcept {
     if (format_) { format_->pb = nullptr; avformat_free_context(format_); format_ = nullptr; }
     if (io_) { av_freep(&io_->buffer); avio_context_free(&io_); }
@@ -40,8 +51,14 @@ void Mp4Output::Cleanup() noexcept {
         std::fprintf(stderr, "Export cleanup failed: %lu\n", GetLastError());
     owned_ = false;
 }
-// FFmpeg封装时经AVIO调用Write，用WriteFile写到本会话句柄并核对长度；失败或短写返回AVERROR(EIO)。
-// 这里确认的是本次写入被接受，不等于系统缓冲已经刷新；Finish才显式刷新。C回调不能抛C++异常。
+
+/**
+ * 功能：将FFmpeg给出的字节写入自有草稿文件。
+ * 参数：opaque — 登记回调时附带的借用上下文指针；回调不能释放它。
+ * 参数：data — 待写入的字节缓冲，只在本次回调中借用。
+ * 参数：size — 本次写入字节数。
+ * 返回：写入字节数；短写或失败返回AVERROR(EIO)。
+ */
 int Mp4Output::Write(void* opaque, const uint8_t* data, int size) {
     auto* self = static_cast<Mp4Output*>(opaque);
     DWORD written = 0;
@@ -49,8 +66,14 @@ int Mp4Output::Write(void* opaque, const uint8_t* data, int size) {
         || written != static_cast<DWORD>(size)) return AVERROR(EIO);
     return size;
 }
-// FFmpeg写MP4时可能查询总大小，或回到前面补写容器说明；分别用GetFileSizeEx和SetFilePointerEx完成。
-// AVSEEK_SIZE只查询而不移动位置，SEEK_SET/CUR/END对应不同定位基准，不认识的参数返回错误码。
+
+/**
+ * 功能：为FFmpeg文件IO移动字节位置，或查询文件大小。
+ * 参数：opaque — 登记回调时附带的借用上下文指针；回调不能释放它。
+ * 参数：offset — 文件定位的字节偏移。
+ * 参数：whence — 定位基准，或AVSEEK_SIZE大小查询标志。
+ * 返回：新字节位置或文件大小；失败返回负FFmpeg错误码。
+ */
 int64_t Mp4Output::Seek(void* opaque, int64_t offset, int whence) {
     auto* self = static_cast<Mp4Output*>(opaque);
     LARGE_INTEGER value{}, position{};
@@ -64,21 +87,33 @@ int64_t Mp4Output::Seek(void* opaque, int64_t offset, int whence) {
     value.QuadPart = offset;
     return SetFilePointerEx(self->file_, value, &position, method) ? position.QuadPart : AVERROR(EIO);
 }
-// ExportMp4创建好各输出轨道后调用avformat_write_header，写下容器头和轨道说明。
-// 成功才标记header_，重复写头或写头失败不能继续当成正常会话写包。
+
+/**
+ * 功能：将已配置的输出轨道写入MP4文件头。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void Mp4Output::WriteHeader() {
     if (header_) throw std::logic_error("MP4 header already written");
     Check(avformat_write_header(format_, nullptr), "Write MP4 header");
     header_ = true;
 }
-// TranscodeTrack接收到编码包并换算好时间后调用这里，av_interleaved_write_frame按轨道时间组织到MP4中。
-// 包对象仍归轨道管理，但包内容引用会被FFmpeg消费；未写头或已经Finish时拒绝再写。
+
+/**
+ * 功能：把编码包按轨道时间交错写入MP4。
+ * 参数：packet — 包对象归调用方；封装器会消费其中的内容引用。
+ * 返回：无返回值。
+ */
 void Mp4Output::WritePacket(AVPacket* packet) {
     if (!header_ || finished_) throw std::logic_error("MP4 packet outside output session");
     Check(av_interleaved_write_frame(format_, packet), "Mux MP4 packet");
 }
-// ExportMp4排空所有轨道后，先av_write_trailer完成MP4说明，再avio_flush清空FFmpeg IO缓冲并检查错误，
-// 接着FlushFileBuffers显式刷新系统文件缓冲，取得大小并关句柄。这里只完成临时文件，之后仍须检查取消再发布。
+
+/**
+ * 功能：写MP4尾部、刷新缓冲并关闭草稿，等待Publish。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void Mp4Output::Finish() {
     if (!header_ || finished_) throw std::logic_error("MP4 finish outside output session");
     Check(av_write_trailer(format_), "Write MP4 trailer");
@@ -92,8 +127,12 @@ void Mp4Output::Finish() {
     file_ = INVALID_HANDLE_VALUE;
     finished_ = true;
 }
-// ExportMp4确认收尾完成且未取消后调用Publish，用不带覆盖标志的MoveFileExW改成最终文件名。
-// 同名目标已存在就失败；只有改名成功才标记published_，让析构知道这个文件已经交给用户。
+
+/**
+ * 功能：将已完成的草稿改为目标文件名，拒绝覆盖已有文件。
+ * 参数：无。
+ * 返回：无返回值。
+ */
 void Mp4Output::Publish() {
     if (!finished_ || published_) throw std::logic_error("MP4 publish outside output session");
     if (!MoveFileExW(temporary_.c_str(), destination_.c_str(), MOVEFILE_WRITE_THROUGH))

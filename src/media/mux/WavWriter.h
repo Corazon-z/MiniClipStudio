@@ -1,41 +1,86 @@
-﻿// WavWriter是项目自己的WAV保存模块，已有录音和--convert的RunAudioCapture通过Open、Push、Finish调用它。
-// 它先用libswresample把解码样本转成48kHz/S16/双声道，再经libavcodec和libavformat写成WAV临时文件，
-// 完成后才发布最终文件。S04播放直接把PCM送设备，不经过本模块；本对象也不创建窗口或线程。
+﻿// 用途：将解码音频统一为48kHz、S16、双声道，保存为WAV。
 #pragma once
 #include "../ffmpeg/FfmpegSupport.h"
 namespace miniclip {
 class WavWriter {
 public:
-    // RunAudioCapture或合成音频实验创建写入器时，只保存目标路径并生成临时名。
-    // 真正打开文件留给Open，这样Open即使失败，已构造的对象仍能正常析构清理。
+
+    /**
+     * 功能：独占创建WAV草稿，记录目标路径。
+     * 参数：destination — 新输出文件的路径；不得覆盖已有文件。
+     * 返回：无（构造函数）。
+     */
     explicit WavWriter(const std::wstring& destination);
-    // 退出录音/转换作用域时归还转换器、编码器、容器及IO，并删除未发布临时文件。
-    // 析构只兜底清理，可能失败的保存收尾必须显式调用Finish并检查结果。
+
+    /**
+     * 功能：释放音频和文件资源，删除尚未完成的草稿。
+     * 参数：无。
+     * 返回：无（析构函数）。
+     */
     ~WavWriter();
-    // 不允许复制输出会话，否则两个对象会重复释放同一文件及FFmpeg上下文。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     WavWriter(const WavWriter&) = delete;
-    // 赋值同样不能复制这组输出资源的所有权。
+
+    /**
+     * 功能：禁止复制本对象，避免重复释放资源或重复管理线程。
+     * 参数：第1项（未命名） — 被禁止复制的同类对象。
+     * 返回：不可调用（已用= delete禁用）。
+     */
     WavWriter& operator=(const WavWriter&) = delete;
-    // 录音准备阶段调用Open建立WAV容器、PCM编码器和输出流，再打开临时文件并写头。
-    // 一个对象只能尝试Open一次，成功后才能向Push交声音帧。
+
+    /**
+     * 功能：创建WAV容器、PCM编码器和输出流，写入文件头。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void Open();
-    // AudioRecorder取出解码帧后调用Push；首帧决定真实输入规格，后续Convert统一规格并编码写入。
-    // 输入帧只借用、不接管；后续格式若变化就报错，不能用旧规格继续解释新声音。
+
+    /**
+     * 功能：接收解码音频帧，转换为目标PCM后写入WAV。
+     * 参数：input — 借用的原始音视频帧，本函数不接管所有权。
+     * 返回：无返回值。
+     */
     void Push(const AVFrame* input);
-    // AudioRecorder停止读包并排完解码器后调用Finish，继续排空swr和编码器、写尾、关IO，再不覆盖发布。
-    // 空录音或任何写入/发布失败都抛异常，因此不能把“已停止采集”直接显示成“已保存成功”。
+
+    /**
+     * 功能：排空音频转换和编码，完成WAV并发布文件。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void Finish();
-    // AudioRecorder用每声道累计有效样本数更新进度；除以48000就是已处理的音频秒数。
+
+    /**
+     * 功能：读取已写入的音频帧数（同一时刻包含所有声道）。
+     * 参数：无。
+     * 返回：已写音频帧数；乘以声道数才是所有声道的样本总数。
+     */
     int64_t Samples() const;
 private:
-    // Push或Finish调用Convert执行一次swr_convert，把实际输出送给编码器并返回有效样本数。
-    // input为空表示取出重采样器剩余样本，预留缓冲容量不能当作真实音频长度。
+
+    /**
+     * 功能：将输入音频转换为48kHz、S16、双声道PCM。
+     * 参数：input — 借用的原始音视频帧，本函数不接管所有权。
+     * 返回：本次重采样实际产出的音频帧数。
+     */
     int Convert(const AVFrame* input);
-    // Send调用Receive取完编码器当前可用包，换算时间单位后写入WAV；EAGAIN/EOF结束本轮。
-    // 一帧输入不保证只产生一个包，因此这里必须循环接收。
+
+    /**
+     * 功能：取尽PCM编码包，写入WAV并更新已写音频帧数。
+     * 参数：无。
+     * 返回：无返回值。
+     */
     void Receive();
-    // Convert用Send提交有效音频帧，Finish则提交空帧通知结束；随后由Receive取走编码包。
-    // 发送遇EAGAIN要先接收再重送原帧，不能丢掉还未被编码器接收的声音。
+
+    /**
+     * 功能：向PCM编码器送帧，并取出可用包。
+     * 参数：frame — 借用的音视频帧；Send/SendEncoded传空帧表示输入结束。
+     * 返回：无返回值。
+     */
     void Send(const AVFrame* frame);
     // 路径、输出上下文、编码器和转换器都由本对象持有；stream_只借用，随output_释放。
     std::wstring destination_, temporary_;

@@ -1,7 +1,4 @@
-// S03的转码总入口在这里：--export命令调用ExportMp4，把一个源素材转换为新的H.264/AAC MP4。
-// libavformat负责打开文件和逐包读取，TranscodeTrack分别处理声音和画面的解码、过滤、编码，
-// Mp4Output负责把成品包装进MP4、写完文件尾并发布。ExportMp4把这些步骤连起来，并汇总进度与指标。
-// 整次会话由当前线程管理；轨道借用输入和输出，所以销毁时先清轨道，再释放它们依赖的文件会话。
+// 用途：组织文件转码：读包、处理轨道、更新进度并发布MP4。
 #define NOMINMAX
 #include "Transcode.h"
 #include "TranscodeTiming.h"
@@ -12,17 +9,31 @@
 
 namespace miniclip {
 namespace {
-// ExportMp4在读包前后、进度回调返回后和发布前调用它；看到原子停止标志就抛取消异常，清理尚未完成的导出。
+
+/**
+ * 功能：检查取消请求，收到请求时抛出取消异常。
+ * 参数：cancel — 借用的取消标志；为true时取消；空指针表示不监听。
+ * 返回：无返回值。
+ */
 void CheckCancel(const std::atomic<bool>* cancel) {
     if (cancel && cancel->load()) throw TranscodeCancelled();
 }
-// libavformat读取时会查询这个回调是否中断；它只返回用户的停止意图，不抛异常或代替外层清理。
+
+/**
+ * 功能：供FFmpeg查询导出取消请求，不在回调中清理资源。
+ * 参数：opaque — 登记回调时附带的借用上下文指针；回调不能释放它。
+ * 返回：非0表示应中断输入，0表示继续。
+ */
 int InterruptExport(void* opaque) {
     const auto* cancel = static_cast<const std::atomic<bool>*>(opaque);
     return cancel && cancel->load();
 }
-// ExportMp4在开始和结束附近调用GetProcessTimes，用两次累计值之差计算本次进程CPU时间。
-// 这里合计所有线程的内核态和用户态时间，不等于用户等了多久，也不能单独说明哪段函数最耗CPU。
+
+/**
+ * 功能：读取本进程累计使用的CPU时间。
+ * 参数：无。
+ * 返回：本进程用户态与内核态累计CPU秒数。
+ */
 double ProcessCpuSeconds() {
     FILETIME created{}, exited{}, kernel{}, user{};
     if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
@@ -31,8 +42,12 @@ double ProcessCpuSeconds() {
         + (uint64_t{user.dwHighDateTime} << 32 | user.dwLowDateTime);
     return ticks / 10000000.0;
 }
-// ExportMp4开始时先检查任务单：本地输入是否存在，输出会否覆盖，片段时间、帧率和音频规格是否在范围内。
-// 宽高须同时指定或同时留空；实际编码尺寸的偶数和面积限制，稍后再由TranscodeTrack构造时检查。
+
+/**
+ * 功能：检查导出路径、编码参数、尺寸及裁剪范围。
+ * 参数：options — 转码配置，包括路径、裁剪区间、尺寸和编码参数。
+ * 返回：无返回值。
+ */
 void ValidateOptions(const TranscodeOptions& options) {
     if (!std::filesystem::is_regular_file(options.inputFile)) throw std::runtime_error("Input is not a local regular file");
     if (options.outputFile.empty() || _wcsicmp(std::filesystem::path(options.outputFile).extension().c_str(), L".mp4") != 0)
@@ -51,9 +66,15 @@ void ValidateOptions(const TranscodeOptions& options) {
         throw std::runtime_error("Audio output: 44100/48000 Hz and mono/stereo only");
 }
 }
-// --export从这里进入S03：检查参数后用libavformat识别文件，选中视频与可选音轨，计算两轨共用的裁剪起点。
-// 再创建Mp4Output和TranscodeTrack，写容器头，将read_frame读出的包按轨道交给PushPacket继续处理。
-// 输入结束后逐轨Finish取完延迟数据，再写文件尾、统计指标并Publish；正式发布之前的失败都不算成功。
+
+/**
+ * 功能：解码所选音视频轨道，处理后重新编码并发布MP4。
+ * 参数：options — 转码配置，包括路径、裁剪区间、尺寸和编码参数。
+ * 参数：cancel — 借用的取消标志；为true时取消；空指针表示不监听。
+ * 参数：onProgress — 可选的同步进度回调，在导出线程执行。
+ * 返回：导出统计，包括帧数、音频帧数、字节数及耗时。
+ * 注意：同步在调用线程执行耗时工作；GUI应交给后台会话调用。
+ */
 TranscodeMetrics ExportMp4(const TranscodeOptions& options, const std::atomic<bool>* cancel,
     const std::function<void(const TranscodeProgress&)>& onProgress) {
     const auto started = std::chrono::steady_clock::now();
@@ -82,18 +103,7 @@ TranscodeMetrics ExportMp4(const TranscodeOptions& options, const std::atomic<bo
     }
     if (!video) throw std::runtime_error("MP4 export requires a non-cover video stream; use --convert for audio WAV");
     // 两轨必须共用同一时间原点：优先取容器起点，未提供时取选中轨道的最早起点，避免抹掉原有的音画偏移。
-    int64_t origin = input.format->start_time;
-    if (origin == AV_NOPTS_VALUE) {
-        origin = 0;
-        bool found = false;
-        for (const AVStream* stream : {video, audio}) {
-            if (stream && stream->start_time != AV_NOPTS_VALUE) {
-                const int64_t start = av_rescale_q(stream->start_time, stream->time_base, AVRational{1, AV_TIME_BASE});
-                if (!found || start < origin) origin = start;
-                found = true;
-            }
-        }
-    }
+    const int64_t origin = TranscodeSourceOrigin(input.format, video, audio);
     const int64_t offset = static_cast<int64_t>(std::llround(options.startSeconds * AV_TIME_BASE));
     if (origin > (std::numeric_limits<int64_t>::max)() - offset)
         throw std::runtime_error("Source time origin is too large");
@@ -108,7 +118,13 @@ TranscodeMetrics ExportMp4(const TranscodeOptions& options, const std::atomic<bo
     int64_t lastReportedFrames = -1;
     auto lastReport = started;
     // 主循环用这个回调隔一段时间报告进度，收尾时强制报一次；调用方可在回调内请求取消，返回后立即检查。
-    auto report = [&](bool force) {
+    auto report =
+    /**
+     * 功能：按时间节流发布当前转码进度。
+     * 参数：force — 是否忽略节流立即上报进度。
+     * 返回：无返回值。
+     */
+    [&](bool force) {
         const auto now = std::chrono::steady_clock::now();
         if (onProgress && (force || (result.videoFrames != lastReportedFrames
             && (lastReportedFrames < 0 || now - lastReport >= std::chrono::milliseconds(250))))) {
